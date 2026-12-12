@@ -17,10 +17,13 @@ Phase 1 includes:
 
 ## Development
 
+The repository pins pnpm 9.15.0 in `package.json`. Use that version and keep
+the lockfile unchanged when setting up an existing checkout.
+
 Install dependencies:
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 ```
 
 Run tests:
@@ -125,7 +128,7 @@ apps/web/.vagrant/runtime/workspace-state.json
 Set `VAGRANT_RUNTIME_DIR` before running the web app to store state somewhere else:
 
 ```bash
-VAGRANT_RUNTIME_DIR=/Users/asuka/Documents/vagrant/.vagrant/runtime pnpm dev
+VAGRANT_RUNTIME_DIR="$PWD/.vagrant/runtime" pnpm dev
 ```
 
 When the store is empty, the web app seeds the `vagrant` project, its default repository, and the demo root issue. Adding a repository from the page posts to `/repositories/create`, writes a new `RepositoryConfig` record through `LocalStore`, and redirects back to `/repositories`.
