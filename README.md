@@ -1,5 +1,7 @@
 # Vagrant
 
+Start the Pi-first ADE with `node ade/server.mjs /path/to/repo`. See the [workbench guide](ade/README.md). The documentation below describes the legacy platform; run it with `pnpm dev:legacy`.
+
 Vagrant is a local-first, open-source multi-agent engineering management platform.
 
 Phase 1 includes:
@@ -50,7 +52,7 @@ pnpm build
 Run the web app:
 
 ```bash
-pnpm dev
+pnpm dev:legacy
 ```
 
 Open `http://localhost:3100`.
@@ -125,7 +127,7 @@ apps/web/.vagrant/runtime/workspace-state.json
 Set `VAGRANT_RUNTIME_DIR` before running the web app to store state somewhere else:
 
 ```bash
-VAGRANT_RUNTIME_DIR=/Users/asuka/Documents/vagrant/.vagrant/runtime pnpm dev
+VAGRANT_RUNTIME_DIR=/Users/asuka/Documents/vagrant/.vagrant/runtime pnpm dev:legacy
 ```
 
 When the store is empty, the web app seeds the `vagrant` project, its default repository, and the demo root issue. Adding a repository from the page posts to `/repositories/create`, writes a new `RepositoryConfig` record through `LocalStore`, and redirects back to `/repositories`.

@@ -1,0 +1,152 @@
+import {spawn, execFileSync} from 'node:child_process';
+import {createHash, randomBytes} from 'node:crypto';
+import {existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync} from 'node:fs';
+import {join, basename} from 'node:path';
+import {tmpdir} from 'node:os';
+import {StringDecoder} from 'node:string_decoder';
+
+const limit=3*1024*1024, active=new Set(['starting','running','stopping']);
+export const git=(cwd,args,env={})=>execFileSync('git',['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false',...args],{cwd,encoding:'utf8',maxBuffer:limit,timeout:20000,stdio:['ignore','pipe','pipe'],env:{...process.env,GIT_OPTIONAL_LOCKS:'0',GIT_TERMINAL_PROMPT:'0',...env}});
+const hash=x=>createHash('sha256').update(x).digest('hex');
+const clip=(x,n=8000)=>String(x??'').slice(0,n);
+const now=()=>new Date().toISOString();
+const id=()=>randomBytes(8).toString('hex');
+function invalid(m,status=400){throw Object.assign(new Error(m),{status});}
+export function patchOf(path){
+ const head=git(path,['rev-parse','HEAD']).trim();
+ const tmp=mkdtempSync(join(tmpdir(),'vagrant-review-'));
+ try{
+  const env={GIT_INDEX_FILE:join(tmp,'index')};
+  git(path,['read-tree',head],env);
+  git(path,['add','-A','--','.'],env);
+  const tree=git(path,['write-tree'],env).trim();
+  const diff=git(path,['diff','--cached','--no-renames','--no-ext-diff','--no-textconv','--binary',head,'--'],env);
+  const summary=git(path,['diff','--cached','--no-renames','--name-status',head,'--'],env).trim();
+  const staged=git(path,['diff','--cached','--name-status',head,'--']).trim();
+  if(staged)invalid('Unstage existing Git changes first; this view reviews the complete working copy.',409);
+  return {head,tree,summary,diff,stamp:hash(JSON.stringify([head,tree,diff]))};
+ }finally{rmSync(tmp,{recursive:true,force:true});}
+}
+
+export function createRuntime({root,home,pi='pi',model='',maxJobs=4,timeoutMs=15*60_000}){
+ root=realpathSync(git(realpathSync(root),['rev-parse','--show-toplevel']).trim());
+ mkdirSync(home,{recursive:true,mode:0o700});home=realpathSync(home);
+ if(home===root||home.startsWith(root+'/'))invalid('Keep ADE data outside the repository.');
+ const state=join(home,'state.json'), worktrees=join(home,'worktrees'), sessions=join(home,'sessions');
+ mkdirSync(worktrees,{recursive:true,mode:0o700});mkdirSync(sessions,{recursive:true,mode:0o700});
+ let tasks=existsSync(state)?JSON.parse(readFileSync(state,'utf8')):[];
+ const processes=new Map(), watchers=new Map(), globalWatchers=new Set();
+ const save=()=>{writeFileSync(state+'.tmp',JSON.stringify(tasks),{mode:0o600});renameSync(state+'.tmp',state);};
+ const find=k=>tasks.find(t=>t.id===k)??invalid('Workspace not found.',404);
+ const view=t=>({id:t.id,title:t.title,branch:t.branch,path:t.path,base:t.base,status:t.status,updated:t.updated,commit:t.commit??null});
+ const list=()=>tasks.map(view);
+ function publish(t,kind,text=''){
+  t.updated=now();const entry={seq:(t.events.at(-1)?.seq??0)+1,at:t.updated,kind,text:clip(text,14000)};
+  t.events.push(entry);if(t.events.length>500)t.events.splice(0,t.events.length-500);
+  // Bound stored content even during a long/verbose session.
+  while(t.events.reduce((n,e)=>n+e.text.length,0)>400_000)t.events.shift();
+  save();
+  for(const fn of watchers.get(t.id)??[])fn(entry,view(t));
+  if(kind!=='assistant')for(const fn of globalWatchers)fn(view(t));
+ }
+ for(const t of tasks)if(active.has(t.status)){t.status='interrupted';publish(t,'state','The ADE restarted; reopen the saved Pi session to continue.');}
+ function create(title,ref='HEAD'){
+  title=typeof title==='string'?title.trim():'';
+  if(!title||title.length>100)invalid('Enter a workspace name (max 100 characters).');
+  if(tasks.length>=100)invalid('Workspace limit reached.');
+  if(typeof ref!=='string'||!/^[a-zA-Z0-9][a-zA-Z0-9/_.-]{0,180}$/.test(ref))invalid('Choose an existing Git branch, tag or commit.');
+  let base;try{base=git(root,['rev-parse','--verify','--end-of-options',ref+'^{commit}']).trim();}catch{invalid('Base ref was not found.');}
+  const key=id(), slug=title.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,36)||'workspace';
+  const branch='ade/'+slug+'-'+key.slice(0,6),path=join(worktrees,key);
+  git(root,['worktree','add','-b',branch,path,base]);
+  const t={id:key,branch,path,base,title,status:'ready',events:[]};
+  tasks.unshift(t);publish(t,'state','Workspace created on '+base.slice(0,9));return view(t);
+ }
+ function live(t){if(active.has(t.status))invalid('Stop or wait for Pi before committing.',409);}
+ function review(key){const t=find(key);return patchOf(t.path);}
+ function commit(key,body){
+  const t=find(key);live(t);
+  const message=typeof body.message==='string'?body.message.trim():'';
+  if(!message||message.length>160)invalid('Enter a commit message (max 160 characters).');
+  if(git(t.path,['symbolic-ref','--quiet','--short','HEAD']).trim()!==t.branch)invalid('Workspace is no longer on its ADE branch.',409);
+  const last=patchOf(t.path);if(body.stamp!==last.stamp)invalid('Changes moved since review. Refresh the diff and review again.',409);
+  if(!last.summary)invalid('No changes to commit.',409);
+  const next=git(t.path,['commit-tree',last.tree,'-p',last.head,'-m',message]).trim();
+  git(t.path,['update-ref','-m','Vagrant ADE reviewed snapshot','refs/heads/'+t.branch,next,last.head]);
+  t.commit=next;
+  try{git(t.path,['read-tree',next]);}catch{publish(t,'diagnostic','Commit succeeded, but Git could not refresh its index. Inspect git status before continuing.');}
+  publish(t,'state','Local commit '+t.commit.slice(0,9));return t.commit;
+ }
+ function processFor(t){
+  if(processes.has(t.id))return processes.get(t.id);
+  if(processes.size>=maxJobs){
+   const idle=[...processes.values()].find(p=>!active.has(p.task.status));
+   if(idle){idle.child.stdin.end();idle.child.kill('SIGTERM');processes.delete(idle.task.id);}
+   if(processes.size>=maxJobs)invalid('All Pi slots are busy.',409);
+  }
+  const dir=join(sessions,t.id);mkdirSync(dir,{recursive:true,mode:0o700});
+  const args=['--mode','rpc','--session-dir',dir,'--tools','read,edit,write','--no-extensions','--no-skills','--no-prompt-templates','--no-mcp','--no-context-files'];
+  if(readdirSync(dir).some(x=>x.endsWith('.jsonl')))args.push('--continue');
+  if(model)args.push('--model',model);
+  const child=spawn(pi,args,{cwd:t.path,stdio:['pipe','pipe','pipe'],shell:false});
+  const p={task:t,child,timer:null,buffer:'',closing:false,prompt:null,abort:null};
+  processes.set(t.id,p);
+  const finish=(status,msg)=>{
+   if(processes.get(t.id)!==p)return;
+   clearTimeout(p.timer); p.prompt=null; p.abort=null;t.status=status;publish(t,'state',msg);
+  };
+  const failure=(msg)=>{if(active.has(t.status))finish('failed',msg);};
+  const decoder=new StringDecoder('utf8');
+  child.stdout.on('data',chunk=>{
+   p.buffer+=decoder.write(chunk);
+   for(let ix;(ix=p.buffer.indexOf('\n'))>=0;){
+    const line=p.buffer.slice(0,ix);p.buffer=p.buffer.slice(ix+1);
+    let evt;try{evt=JSON.parse(line);}catch{if(line.trim())publish(t,'diagnostic','Ignored non-JSON stdout from Pi.');continue;}
+    if(evt.type==='response'&&p.prompt&&evt.id===p.prompt){
+     if(!evt.success)finish('failed',evt.error??'Pi rejected the prompt.');
+     else if(evt.data?.disposition==='handled')finish('ready','Pi handled the command without starting a run.');
+    }
+    if(evt.type==='response'&&p.abort&&evt.id===p.abort&&!evt.success){publish(t,'diagnostic',evt.error??'Abort was rejected.');p.child.kill('SIGTERM');}
+    if(evt.type==='agent_start'&&t.status==='starting'){t.status='running';publish(t,'state','Pi is working.');}
+    if(evt.type==='message_update'&&evt.assistantMessageEvent?.type==='text_delta')publish(t,'assistant',evt.assistantMessageEvent.delta);
+    if(evt.type==='tool_execution_start'||evt.type==='tool_execution_end')publish(t,'tool',(evt.toolName??'tool')+(evt.type.endsWith('_start')?' · running':evt.isError?' · failed':' · done'));
+    if(evt.type==='message_end'&&evt.message?.role==='assistant'){
+     p.error=evt.message.stopReason==='error'?evt.message.errorMessage??'Provider error':null;
+    }
+    if(evt.type==='agent_settled'&&active.has(t.status)){
+     const stop=t.status==='stopping'||evt.aborted===true;finish(stop?'interrupted':p.error?'failed':'review',stop?'Stopped. Changes are preserved.':p.error??'Pi finished. Review the working tree.');p.error=null;
+    }
+   }
+   if(p.buffer.length>limit){failure('Pi returned an oversized record.');child.kill('SIGTERM');}
+  });
+  child.stderr.on('data',chunk=>{const d=clip(chunk,1600).trim();if(d)publish(t,'diagnostic',d);});
+  child.stdin.on('error',()=>failure('Pi process is not accepting commands.'));
+  child.on('error',e=>failure(e.code==='ENOENT'?'Pi CLI not found. Install Pi and configure a model before running.':e.message));
+  child.on('close',code=>{
+   if(processes.get(t.id)!==p)return;
+   if(t.status==='stopping')finish('interrupted','Stopped. Changes are preserved.');
+   else failure('Pi exited before completing'+(code===null?'.':' (code '+code+').'));
+   clearTimeout(p.timer);processes.delete(t.id);
+  });
+  return p;
+ }
+ function send(p,type,extra={}){
+  const cmd=id();p.child.stdin.write(JSON.stringify({id:cmd,type,...extra})+'\n');return cmd;
+ }
+ function prompt(key,message){
+  const t=find(key);live(t);
+  if(typeof message!=='string'||!message.trim()||message.length>24_000)invalid('Enter a task prompt (max 24,000 characters).');
+  const p=processFor(t);p.error=null;t.status='starting';publish(t,'user',message.trim());
+  p.prompt=send(p,'prompt',{message:message.trim()});
+  p.timer=setTimeout(()=>{t.status='stopping';publish(t,'state','Run timed out; stopping Pi.');p.child.kill('SIGTERM');setTimeout(()=>p.child.kill('SIGKILL'),2000).unref();},timeoutMs);
+  p.timer.unref();return view(t);
+ }
+ function abort(key){
+  const t=find(key),p=processes.get(key);if(!p||!['starting','running'].includes(t.status))invalid('No run to stop.',409);
+  t.status='stopping';publish(t,'state','Stop requested.');p.abort=send(p,'abort');
+  clearTimeout(p.timer);p.timer=setTimeout(()=>{p.child.kill('SIGTERM');setTimeout(()=>p.child.kill('SIGKILL'),1500).unref();},4500);p.timer.unref();
+  return view(t);
+ }
+ function watch(key,fn){const t=find(key);if(!watchers.has(key))watchers.set(key,new Set());const group=watchers.get(key);group.add(fn);return ()=>{group.delete(fn);if(!group.size)watchers.delete(key);};}
+ return {root,name:basename(root),watchAll(fn){globalWatchers.add(fn);return ()=>globalWatchers.delete(fn);},list,create,review,commit,prompt,abort,watch,detail:key=>{const t=find(key);return {workspace:view(t),events:t.events.slice()};},close:()=>{for(const p of processes.values()){p.child.stdin.end();p.child.kill('SIGTERM');}}};
+}
