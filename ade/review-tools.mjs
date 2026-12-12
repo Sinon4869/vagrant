@@ -92,11 +92,14 @@ export function createReviewTools({runtime,home,ghBin='gh',execute=runFile}){
   return patch;
  }
  let githubRunning=false;
- function workspaceRoot(id){return runtime.workspaceContext?.(id).root??runtime.root;}
+ function workspaceRemote(id){
+  try{return readGitHubOrigin(runtime.workspaceContext?.(id).root??runtime.root);}
+  catch{return null;}
+ }
  async function lookup(id,body){
   if(!['issue','pr'].includes(body.kind)||!Number.isInteger(body.number)||body.number<1||body.number>2_147_483_647)
    fail('Enter an issue or pull request number.');
-  const repo=readGitHubOrigin(workspaceRoot(id));
+  const repo=workspaceRemote(id);
   if(!repo)fail('Set one GitHub.com fetch URL for the local origin remote first.',409);
   if(githubRunning)fail('Another GitHub lookup is in progress.',409);
   const env={...process.env,GH_HOST:'github.com',GH_PROMPT_DISABLED:'1',GH_NO_UPDATE_NOTIFIER:'1',
@@ -125,14 +128,14 @@ export function createReviewTools({runtime,home,ghBin='gh',execute=runFile}){
   const own=notes.filter(note=>note.workspaceId===id);
   switch(body.action){
    case 'list':
-    return {notes:own,github:readGitHubOrigin(workspaceRoot(id))};
+    return {notes:own,github:workspaceRemote(id)};
    case 'add':{
-    const patch=reviewStamp(id,workspace,body.stamp);
     if(!Number.isInteger(body.row)||body.row<0||body.row>=15000)fail('Select a line in the review diff.');
-    const anchor=parsePatchLines(patch.diff)[body.row];
-    if(!anchor)fail('Select a changed line or a surrounding line in a diff hunk.');
     const message=typeof body.message==='string'?body.message.trim():'';
     if(!message||message.length>MAX_NOTE||/\x00/.test(message))fail('Enter a note of up to '+MAX_NOTE+' characters.');
+    const patch=reviewStamp(id,workspace,body.stamp);
+    const anchor=parsePatchLines(patch.diff)[body.row];
+    if(!anchor)fail('Select a changed line or a surrounding line in a diff hunk.');
     if(notes.length>=MAX_NOTES||own.length>=MAX_WORKSPACE_NOTES||own.filter(n=>n.stamp===patch.stamp).length>=MAX_PATCH_NOTES)
      fail('Review note limit reached. Delete an older note to add another.',409);
     const note={id:randomBytes(8).toString('hex'),workspaceId:id,stamp:patch.stamp,anchor,message,createdAt:new Date().toISOString()};

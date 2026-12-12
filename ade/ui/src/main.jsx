@@ -1,0 +1,179 @@
+import {useCallback,useEffect,useRef,useState} from 'react';
+import {createRoot} from 'react-dom/client';
+import {Activity,Archive,ArrowRight,Braces,ChevronRight,CircleStop,Copy,FolderGit2,GitBranch,Layers3,MessageSquare,Monitor,Plus,RotateCcw,Search,Send,Terminal} from 'lucide-react';
+import {Button} from '@/components/ui/button';
+import {Badge} from '@/components/ui/badge';
+import {Card,CardContent,CardHeader,CardTitle} from '@/components/ui/card';
+import {Dialog,DialogContent,DialogDescription,DialogFooter,DialogHeader,DialogTitle} from '@/components/ui/dialog';
+import {Input} from '@/components/ui/input';
+import {ScrollArea} from '@/components/ui/scroll-area';
+import {Separator} from '@/components/ui/separator';
+import {Tabs,TabsContent,TabsList,TabsTrigger} from '@/components/ui/tabs';
+import {Textarea} from '@/components/ui/textarea';
+import {api,appendEvents,busy,label,parseTasks,readonly,workspacePath} from './client.js';
+import {FilePane,ReviewPane,TerminalPane} from './tool-panes.jsx';
+import './index.css';
+import '../../web/editor.css';
+
+const storage={get(k){try{return localStorage.getItem(k);}catch{return null;}},set(k,v){try{localStorage.setItem(k,v);}catch{}}};
+const quote=s=>"'"+String(s).replaceAll("'","'\"'\"'")+"'";
+const kind={assistant:'Pi',user:'你',tool:'工具',state:'状态',diagnostic:'诊断'};
+const appearance=w=>w.status==='failed'?'destructive':busy(w.status)||w.status==='review'?'secondary':'outline';
+function RunBadge({w}){return <Badge variant={appearance(w)} className={busy(w.status)?'live-badge':''}>{label(w)}</Badge>;}
+function DraftDialog({open,setOpen,repos,onCreate}){
+ const [ title,setTitle ]=useState(''),[ref,setRef]=useState('HEAD'),[repo,setRepo]=useState(''),[batch,setBatch]=useState(''),[useBatch,setBatchMode]=useState(false),[wait,setWait]=useState(false),[error,setError]=useState('');
+ async function submit(e){
+  e.preventDefault();setError('');setWait(true);
+  try{
+   const ids=await onCreate(parseTasks(title,useBatch?batch:''),ref.trim(),repo||repos[0]?.id);
+   setTitle('');setBatch('');setOpen(false);return ids;
+  }catch(e){setError(e.message);if(e.remaining)setBatch(e.remaining.join('\n'));}
+  finally{setWait(false);}
+ }
+ return <Dialog open={open} onOpenChange={x=>{if(!wait){setOpen(x);setError('');}}}><DialogContent className="sm:max-w-md"><DialogHeader><DialogTitle>新建工作区</DialogTitle><DialogDescription>从 Git 分支、标签或提交开始。每项任务使用独立 worktree。</DialogDescription></DialogHeader>
+ <form onSubmit={submit} className="space-y-4">
+  {repos.length>1&&<label className="field">Git 仓库<select value={repo||repos[0]?.id} onChange={e=>setRepo(e.target.value)}>{repos.map(r=><option key={r.id} value={r.id}>{r.name} · {r.root}</option>)}</select></label>}
+  {useBatch?<label className="field">任务列表（每行一个）<Textarea autoFocus value={batch} onChange={e=>setBatch(e.target.value)} rows={4} maxLength={650}/></label>:<label className="field">工作区名称<Input autoFocus value={title} onChange={e=>setTitle(e.target.value)} placeholder="例如：优化项目配置" maxLength={100}/></label>}
+  <label className="field">基础引用<Input value={ref} onChange={e=>setRef(e.target.value)} required maxLength={180}/></label>
+  {error&&<p role="alert" className="text-sm text-destructive">{error}</p>}
+  <DialogFooter><Button type="button" variant="ghost" onClick={()=>setBatchMode(x=>!x)} disabled={wait}>{useBatch?'切到单任务':'批量创建'}</Button><Button type="submit" disabled={wait}>{wait?'创建中…':'创建工作区'}<ArrowRight/></Button></DialogFooter>
+ </form></DialogContent></Dialog>;
+}
+function Conversation({w,events,promptRef,onSend,onError,onAction,pending,follow}){
+ const end=useRef(null);
+ const groups=events.reduce((a,e)=>{
+  if(e.kind==='assistant'&&a.at(-1)?.kind==='assistant')a.at(-1).text+=e.text;else a.push({...e});return a;
+ },[]);
+ useEffect(()=>{if(follow.current)end.current?.scrollIntoView({block:'nearest',behavior:'instant'});},[events]);
+ async function send(e){
+  e.preventDefault();const input=promptRef.current;
+  if(!input.value.trim()||readonly(w)||pending)return;
+  try{await onSend(input.value);input.value='';}catch(e){onError(e);}
+ }
+ return <Card className="m-0 min-w-0 shadow-none">
+ <CardHeader className="gap-2"><div className="flex flex-wrap items-center justify-between gap-2"><CardTitle className="flex items-center gap-2 text-sm"><MessageSquare size={16}/>Pi 会话</CardTitle>
+ <div className="flex flex-wrap gap-1"><Button type="button" variant="ghost" size="sm" disabled={busy(w.status)||w.archived} onClick={()=>onAction(w.handedOff?'return':'handoff')}><Terminal/>{w.handedOff?'接回会话':'交给终端'}</Button><Button type="button" variant="outline" size="sm" disabled={!['starting','running'].includes(w.status)} onClick={()=>onAction('abort')}><CircleStop/>停止</Button></div></div></CardHeader>
+ <CardContent className="space-y-3">
+ <ScrollArea className="message-scroll" onWheel={e=>{const v=e.currentTarget.querySelector('[data-slot=scroll-area-viewport]')??e.currentTarget.firstElementChild;follow.current=v?v.scrollHeight-v.scrollTop-v.clientHeight<96:true;}}>
+  <div className="space-y-3 pr-2" aria-live="polite">{groups.length?groups.map(e=><article key={e.seq} className={'message message-'+e.kind}><span>{kind[e.kind]??e.kind}</span><div>{e.text}</div></article>):<div className="conversation-empty"><Braces size={25}/><p>会话尚未开始</p><small>输入要交给 Pi 的开发任务。</small></div>}<div ref={end}/></div>
+ </ScrollArea>
+ <form onSubmit={send} className="space-y-2"><label htmlFor="prompt-input" className="text-xs font-medium">给 Pi 的任务</label>
+ <Textarea id="prompt-input" ref={promptRef} rows={4} maxLength={24000} required disabled={readonly(w)} placeholder={w.handedOff?'Pi 会话已交给终端。':w.archived?'恢复工作区后可以继续。':'描述你要做的改动…'} onKeyDown={e=>{if((e.metaKey||e.ctrlKey)&&e.key==='Enter'){e.preventDefault();e.currentTarget.form.requestSubmit();}}}/>
+ <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground"><span>模型使用你配置的 Pi 账号</span><Button size="sm" type="submit" disabled={pending||readonly(w)}><Send/>{pending?'发送中…':'发送给 Pi'}</Button></div></form></CardContent></Card>;
+}
+function App(){
+ const [repos,setRepos]=useState([]),[rows,setRows]=useState([]),[workspace,setWorkspace]=useState(null),[events,setEvents]=useState([]),[patch,setPatch]=useState(null),[filter,setFilter]=useState(''),[archived,showArchived]=useState(false);
+ const [current,setCurrent]=useState('conversation'),[modal,setModal]=useState(false),[rail,showRail]=useState(true),[light,setLight]=useState(()=>storage.get('vagrant.theme')==='light'),[status,setStatus]=useState(null),[loading,setLoading]=useState(true),[busyPrompt,posting]=useState(false),[returnDialog,askReturn]=useState(false);
+ const selectedRef=useRef(null), promptRef=useRef(null),drafts=useRef(new Map()),generation=useRef(0),patchGeneration=useRef(0),stream=useRef(null),follow=useRef(true);
+ const err=useCallback(e=>setStatus({type:'error',value:e.message??String(e)}),[]);
+ const success=useCallback(value=>setStatus({type:'success',value}),[]);
+ const update=useCallback(w=>{
+  setRows(r=>{
+   const prev=r.find(x=>x.id===w.id);if(prev&&prev.updated>w.updated)return r;
+   return [w,...r.filter(x=>x.id!==w.id)].sort((a,b)=>b.updated.localeCompare(a.updated));
+  });
+  if(selectedRef.current?.id===w.id&&selectedRef.current.updated<=w.updated){selectedRef.current=w;setWorkspace(w);}
+ },[]);
+ const loadPatch=useCallback(async()=>{
+  const id=selectedRef.current?.id,version=++patchGeneration.current;if(!id)return;
+  const result=await api(workspacePath(id,'diff'));
+  if(version===patchGeneration.current&&selectedRef.current?.id===id)setPatch(result);
+ },[]);
+ const choose=useCallback(async(id)=>{
+  if(selectedRef.current?.id===id)return;
+  const old=selectedRef.current?.id;if(old&&promptRef.current)drafts.current.set(old,promptRef.current.value);
+  const ticket=++generation.current;patchGeneration.current++;stream.current?.close();stream.current=null;setStatus(null);
+  try{
+   const state=await api(workspacePath(id));if(ticket!==generation.current)return;
+   selectedRef.current=state.workspace;storage.set('vagrant.workspace',id);setWorkspace(state.workspace);setEvents(state.events);setPatch(null);follow.current=true;setCurrent('conversation');
+   const connection=new EventSource(workspacePath(id,'events')+'?after='+(state.events.at(-1)?.seq??0));stream.current=connection;
+   connection.onmessage=e=>{
+    if(generation.current!==ticket)return;
+    const d=JSON.parse(e.data),was=selectedRef.current?.status;
+    setEvents(es=>appendEvents(es,[d.event]));update(d.workspace);
+    if((busy(was)||d.event.kind==='state')&&!busy(d.workspace.status))loadPatch().catch(err);
+   };
+   connection.addEventListener('catchup',e=>{
+    if(generation.current!==ticket)return;const d=JSON.parse(e.data);setEvents(es=>appendEvents(es,d.events));update(d.workspace);loadPatch().catch(err);
+   });
+   await loadPatch();
+  }catch(e){if(generation.current===ticket)err(e);}
+ },[update,loadPatch,err]);
+ useEffect(()=>{
+  let live=true,connection;
+  api('/api/state').then(s=>{
+   if(!live)return;
+   setRows(s.workspaces);setRepos(s.repositories??[]);setLoading(false);
+   connection=new EventSource('/api/activity');connection.onmessage=e=>{if(live)setRows(JSON.parse(e.data));};
+   const recent=storage.get('vagrant.workspace'),item=s.workspaces.find(x=>x.id===recent&&!x.archived)??s.workspaces.find(x=>!x.archived);
+   if(item)void choose(item.id);
+  }).catch(e=>{if(live){setLoading(false);err(e);}});
+  return ()=>{live=false;connection?.close();stream.current?.close();generation.current++;};
+ },[choose,err]);
+ useEffect(()=>{document.documentElement.classList.toggle('dark',!light);storage.set('vagrant.theme',light?'light':'dark');},[light]);
+ useEffect(()=>{if(workspace&&promptRef.current)promptRef.current.value=drafts.current.get(workspace.id)??'';},[workspace?.id]);
+ async function create(titles,ref,repo){
+  let first=null,count=0;
+  try{for(const title of titles){const w=await api('/api/workspaces',{title,ref,repo});update(w);first??=w.id;count++;}}
+  catch(e){if(first)await choose(first);throw Object.assign(Error((count?'已创建 '+count+' 项。':'')+e.message),{remaining:titles.slice(count)});}
+  if(first)await choose(first);if(window.matchMedia('(max-width: 760px)').matches)showRail(false);
+ }
+ async function send(message){
+  const w=selectedRef.current;if(readonly(w))return;
+  posting(true);
+  try{update(await api(workspacePath(w.id,'prompt'),{message}));drafts.current.delete(w.id);}
+  finally{posting(false);}
+ }
+ const onTerminalChange=useCallback(()=>loadPatch().catch(err),[loadPatch,err]);
+ async function copy(value,fallback){
+  try{await navigator.clipboard.writeText(value);success(fallback);}catch{success(value);}
+ }
+ async function action(op,confirmed=false){
+  const w=selectedRef.current;if(!w)return;
+  if(op==='return'&&!confirmed){askReturn(true);return;}
+  setStatus(null);
+  try{
+   const b=op==='archive'?{archived:!w.archived}:{};
+   const result=await api(workspacePath(w.id,op),b);
+   if(op==='handoff'){
+    update(result.workspace);
+    const cmd='cd '+quote(result.cwd)+' && pi --session '+quote(result.session)+' --no-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files --tools read,edit,write';
+    await copy(cmd,'已复制 Pi 交接命令。请在运行工作台的机器上执行。');
+   }else update(result);
+  }catch(e){err(e);}
+ }
+ const visible=rows.filter(w=>(archived||!w.archived||w.id===workspace?.id)&&[w.title,w.branch,label(w),repos.find(r=>r.id===w.repo)?.name].join(' ').toLowerCase().includes(filter.trim().toLowerCase()));
+ return <div className="workbench">
+ <header className="topbar">
+  <div className="identity"><Button onClick={()=>showRail(x=>!x)} variant="ghost" size="icon" aria-label="切换工作区侧栏" aria-expanded={rail}><Layers3/></Button><div className="brand-mark"><Braces size={18}/></div><strong>Vagrant</strong><span>Pi 工作台</span></div>
+  <div className="top-actions"><Badge variant="outline"><span className="app-dot"/>本机运行</Badge><Button size="icon" variant="ghost" aria-label={light?'切换深色':'切换浅色'} onClick={()=>setLight(x=>!x)}><Monitor/></Button></div>
+ </header>
+ <div className={rail?'layout':'layout rail-collapsed'}>
+  {rail&&<aside className="sidebar"><div className="sidebar-title"><div><h2>工作区</h2><p>{repos.length||1} 个仓库 · {rows.filter(w=>busy(w.status)).length} 个正在运行</p></div><Button variant="outline" size="icon" aria-label="新建工作区" onClick={()=>setModal(true)}><Plus/></Button></div>
+   <div className="search-wrap"><Search size={14}/><Input value={filter} onChange={e=>setFilter(e.target.value)} placeholder="按任务、分支或状态查找" aria-label="筛选工作区"/></div>
+   <ScrollArea className="repo-scroll"><div className="space-y-1 pr-2">{visible.map(w=><Button key={w.id} variant={workspace?.id===w.id?'secondary':'ghost'} className="workspace-row" type="button" aria-pressed={w.id===workspace?.id} onClick={()=>{void choose(w.id);if(window.matchMedia('(max-width: 760px)').matches)showRail(false);}}>
+    <FolderGit2 className="muted-icon"/><span className="workspace-id"><strong>{w.title}</strong><small>{repos.find(r=>r.id===w.repo)?.name||w.branch}</small></span><RunBadge w={w}/></Button>)}
+    {!visible.length&&<p className="p-3 text-sm text-muted-foreground">{loading?'读取工作区…':filter?'没有匹配的工作区':'暂无工作区'}</p>}</div></ScrollArea>
+   <Separator/><label className="archive-switch"><input type="checkbox" checked={archived} onChange={e=>showArchived(e.target.checked)}/> 显示已归档</label>
+  </aside>}
+  <main className="main-area">
+  {status&&<div className={'notice notice-'+status.type} role={status.type==='error'?'alert':'status'}><span>{status.value}</span><Button variant="ghost" size="sm" onClick={()=>setStatus(null)} aria-label="关闭提示">关闭</Button></div>}
+  {!workspace?<Card className="landing shadow-none"><CardContent className="space-y-5"><Badge variant="outline"><Activity size={13}/> 本地开发环境</Badge><h1>一个任务，<br/>一个工作区。</h1><p>让 Pi 在独立分支里工作。查看改动、留下批注，再决定提交什么。</p><Button disabled={loading} onClick={()=>setModal(true)}><Plus/>新建工作区<ArrowRight/></Button></CardContent></Card>:<>
+   <div className="workspace-head"><div><div className="breadcrumb"><Layers3 size={14}/> 工作区 <ChevronRight size={13}/> {repos.find(r=>r.id===workspace.repo)?.name??'Git'}</div><h1>{workspace.title}</h1><div className="branch-line"><GitBranch size={14}/><code>{workspace.branch}</code><RunBadge w={workspace}/></div></div>
+    <div className="head-actions"><Button size="sm" variant="outline" onClick={()=>copy(workspace.path,'工作目录已复制')}><Copy/>复制目录</Button><Button size="sm" variant="outline" disabled={busy(workspace.status)||workspace.handedOff} onClick={()=>action('archive')}>{workspace.archived?<RotateCcw/>:<Archive/>}{workspace.archived?'恢复':'归档'}</Button></div></div>
+   <Tabs value={current} onValueChange={setCurrent} className="workspace-tabs">
+    <TabsList aria-label="工作区面板"><TabsTrigger value="conversation"><MessageSquare/>会话与审阅</TabsTrigger><TabsTrigger value="files"><Braces/>文件</TabsTrigger><TabsTrigger value="terminal"><Terminal/>人工终端</TabsTrigger></TabsList>
+    <TabsContent value="conversation" forceMount className="panel-slot"><div className="work-grid">
+     <Conversation key={workspace.id} w={workspace} events={events} promptRef={promptRef} onSend={send} onError={err} onAction={action} pending={busyPrompt} follow={follow}/>
+     <ReviewPane key={workspace.id} w={workspace} patch={patch} loadPatch={loadPatch} promptRef={promptRef} onError={err} onSuccess={success}/>
+    </div></TabsContent>
+    <TabsContent value="files" forceMount className="panel-slot"><FilePane w={workspace} onChange={loadPatch} onError={err}/></TabsContent>
+    <TabsContent value="terminal" forceMount className="panel-slot"><TerminalPane w={workspace} onChange={onTerminalChange}/></TabsContent>
+   </Tabs></>}
+  </main>
+ </div>
+ <DraftDialog open={modal} setOpen={setModal} repos={repos} onCreate={create}/>
+ <Dialog open={returnDialog} onOpenChange={askReturn}><DialogContent><DialogHeader><DialogTitle>接回 Pi 会话</DialogTitle><DialogDescription>请先退出外部终端中的 Pi，避免两边同时写同一份会话。</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" onClick={()=>askReturn(false)}>取消</Button><Button onClick={()=>{askReturn(false);void action('return',true);}}>已退出，接回会话</Button></DialogFooter></DialogContent></Dialog>
+ </div>;
+}
+createRoot(document.getElementById('root')).render(<App/>);

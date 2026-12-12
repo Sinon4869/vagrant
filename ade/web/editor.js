@@ -245,7 +245,7 @@ export function mountWorkspaceEditor(container,{request,onSaved,drafts=new Map()
   if(!file||readOnly||saving)return;
   const draft=currentDraft();
   const base=draft?.base??normal(file.content);
-  if(input.value===base)drafts.delete(file.path);
+  if(input.value===base&&(!draft||draft.revision===file.revision))drafts.delete(file.path);
   else{
    const endings=draft?.endings??(file.content.includes('\r\n')&&!file.content.replace(/\r\n/g,'').match(/[\r\n]/)?'\r\n':file.content.includes('\r')&&!file.content.includes('\n')?'\r':'\n');
    drafts.set(file.path,{content:input.value,base,endings,revision:draft?.revision??file.revision});

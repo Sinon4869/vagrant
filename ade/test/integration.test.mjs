@@ -9,7 +9,7 @@ test('workbench serves all panes and carries editor changes into review notes an
  const dir=mkdtempSync(join(tmpdir(),'vagrant-integration-')),root=join(dir,'repo'),home=join(dir,'ade');
  mkdirSync(root);git(root,['init','-qb','main']);git(root,['config','user.name','Test']);git(root,['config','user.email','test@example.invalid']);
  writeFileSync(join(root,'README.md'),'base\n');git(root,['add','.']);git(root,['commit','-qm','Fixture']);
- const rt=createRuntime({root,home}),s=serve(rt,0,{home});await new Promise(resolve=>s.once('listening',resolve));
+ const rt=createRuntime({root,home}),s=serve(rt,0,{home,frontend:'legacy'});await new Promise(resolve=>s.once('listening',resolve));
  t.after(async()=>{rt.close();s.closeAllConnections();await new Promise(ok=>s.close(ok));rmSync(dir,{recursive:true,force:true});});
  const origin='http://127.0.0.1:'+s.address().port,{key}=await fetch(origin+'/api/state').then(r=>r.json());
  const post=async(path,data)=>{const r=await fetch(origin+path,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json','X-ADE-Token':key},body:JSON.stringify(data)});const j=await r.json();assert(r.ok,JSON.stringify(j));return j;};

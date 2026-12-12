@@ -1,6 +1,6 @@
 import {createServer} from 'node:http';
 import {randomBytes, timingSafeEqual} from 'node:crypto';
-import {readFileSync} from 'node:fs';
+import {existsSync,readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {homedir} from 'node:os';
 import {resolve,join} from 'node:path';
@@ -9,7 +9,9 @@ import * as editor from './editor.mjs';
 import {createReviewTools} from './review-tools.mjs';
 import {createTerminals} from './terminal.mjs';
 
-export function serve(runtime,port=4312,{home=runtime.home,enableTerminal=true}={}){
+export function serve(runtime,port=4312,{home=runtime.home,enableTerminal=true,frontend='auto'}={}){
+ const uiRoot=new URL('./ui/dist/',import.meta.url);
+ const hasUI=frontend!=='legacy'&&existsSync(new URL('index.html',uiRoot));
  const terminals=enableTerminal?createTerminals({runtime}):null;
  const reviewTools=home?createReviewTools({runtime,home}):null;
  const key=randomBytes(32).toString('hex');
@@ -37,6 +39,12 @@ export function serve(runtime,port=4312,{home=runtime.home,enableTerminal=true}=
   if(q.headers.host!==host||(q.headers.origin&&q.headers.origin!==origin)||q.headers['sec-fetch-site']==='cross-site')return json(r,403,{error:'Loopback origin required.'});
   try{
    const {pathname:p,searchParams}=new URL(q.url,origin);
+   if(q.method==='GET'&&hasUI&&(p==='/'||/^\/ui-assets\/[a-zA-Z0-9_-]+\.(js|css)$/.test(p))){
+    const name=p==='/'?'index.html':p.slice(1);
+    const type=p==='/'?'text/html':p.endsWith('.js')?'text/javascript':'text/css';
+    const bytes=readFileSync(new URL(name,uiRoot));
+    r.writeHead(200,{'Content-Type':type+'; charset=utf-8'});return r.end(bytes);
+   }
    if(q.method==='GET'&&Object.hasOwn(assets,p)){
     const [file,type]=assets[p];r.writeHead(200,{'Content-Type':type});return r.end(readFileSync(new URL('./web/'+file,import.meta.url)));
    }

@@ -58,7 +58,7 @@ export function mountReviewTools({api,patchElement,commitMessage,promptMessage=d
  ghForm.append(label('类型',ghKind),label('编号',ghNumber),ghSubmit);
  githubPanel.append(node('p','只查询 origin 对应仓库的元数据，需要本机 gh 已登录。'),ghRemote,ghForm,ghInfo,ghResult);
 
- let generation=0,workspace=null,patch=null,anchors=[],localNotes=[],remote=null,picked=null,marked=0;
+ let generation=0,workspace=null,patch=null,anchors=[],localNotes=[],remote=null,picked=null,marked=0,counts=new Map();
  let saving=false,drafting=false,looking=false,listing=0,context='';
  const endpoint=()=>'/api/workspaces/'+workspace.id+'/review-tools';
  const report=(el,message)=>{el.textContent=message;};
@@ -74,8 +74,6 @@ export function mountReviewTools({api,patchElement,commitMessage,promptMessage=d
   fillCommit.disabled=!commitMessage||!draftCommit.value.trim()||!reviewing()||draftOutput.hidden;
  }
  function syncMarkers(){
-  const counts=new Map();
-  for(const n of current())counts.set(n.anchor.row,(counts.get(n.anchor.row)??0)+1);
   for(const marker of patchElement.querySelectorAll('button.review-line-marker')){
    const row=Number(marker.dataset.reviewRow),num=counts.get(row)??0;
    const a=anchors[row];
@@ -95,14 +93,15 @@ export function mountReviewTools({api,patchElement,commitMessage,promptMessage=d
     if(!workspace||del.disabled)return;const gen=generation;del.disabled=true;
     try{
      await api(endpoint(),{action:'remove',noteId:note.id,stamp:note.stamp});
-    if(since(gen)){listing++;localNotes=localNotes.filter(n=>n.id!==note.id);renderNotes();report(notesInfo,'批注已删除。');}
+    if(since(gen)){void list();localNotes=localNotes.filter(n=>n.id!==note.id);renderNotes();report(notesInfo,'批注已删除。');}
     }catch(e){if(since(gen)){report(notesInfo,e.message);del.disabled=false;}}
    };
    return li;
   }
   const now=current(),past=localNotes.filter(n=>n.stamp!==patch?.stamp);
+  counts=new Map();for(const n of now)counts.set(n.anchor.row,(counts.get(n.anchor.row)??0)+1);
   notesList.replaceChildren(...now.map(item));
-  olderList.replaceChildren(...past.toReversed().map(item));
+  olderList.replaceChildren(...past.reverse().map(item));
   olderHeading.textContent='历史差异的批注（'+past.length+'）';
   older.hidden=past.length===0;
   controls();syncMarkers();
@@ -125,7 +124,7 @@ export function mountReviewTools({api,patchElement,commitMessage,promptMessage=d
   try{
    const {note}=await api(endpoint(),{action:'add',stamp:patch.stamp,row:picked.row,message:noteText.value});
    if(since(gen)){
-    listing++;
+    void list();
     if(!localNotes.some(n=>n.id===note.id))localNotes.push(note);
     renderNotes();noteText.value='';noteForm.hidden=true;report(notesInfo,'批注已保存在本机。');
    }
@@ -205,7 +204,7 @@ export function mountReviewTools({api,patchElement,commitMessage,promptMessage=d
    const anchor=anchors[index];if(!anchor)return;
    const marker=button(String(anchor.newLine??anchor.oldLine));marker.className='review-line-marker';
    marker.dataset.reviewRow=String(index);marker.disabled=!reviewing();marker.tabIndex=marked++===0?0:-1;
-   const count=current().filter(n=>n.anchor.row===index).length;marker.dataset.noteCount=String(count);
+   const count=counts.get(index)??0;marker.dataset.noteCount=String(count);
    if(count)marker.textContent+=' · '+count;
    marker.setAttribute('aria-label','为 '+lineName(anchor)+' 添加批注'+(count?'（已有 '+count+' 条）':''));
    marker.onclick=()=>{

@@ -1,6 +1,6 @@
 # Vagrant
 
-Start the Pi-first ADE with `node ade/server.mjs /path/to/repo`. See the [workbench guide](ade/README.md). The documentation below describes the legacy platform; run it with `pnpm dev:legacy`.
+Prepare the [shadcn workbench](ade/ui/README.md) and start the Pi-first ADE with `node ade/server.mjs /path/to/repo`. See the [workbench guide](ade/README.md). The documentation below describes the legacy platform; run it with `pnpm dev:legacy`.
 
 Vagrant is a local-first, open-source multi-agent engineering management platform.
 

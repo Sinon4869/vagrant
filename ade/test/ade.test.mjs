@@ -54,7 +54,7 @@ test('hands off a saved Pi session and blocks the workbench until explicit retur
  r.prompt(w.id,'second');await state(r,w.id,'review');
 });
 test('HTTP workbench requires same-origin mutations, sends SSE replay, and rejects nonexistent projects',async t=>{
- const {open}=fixture(t),r=open(),s=serve(r,0);await new Promise(resolve=>s.once('listening',resolve));
+ const {open}=fixture(t),r=open(),s=serve(r,0,{frontend:'legacy'});await new Promise(resolve=>s.once('listening',resolve));
  t.after(()=>{s.closeAllConnections();s.close();});
  const origin='http://127.0.0.1:'+s.address().port;
  const call=(route,data,key,site=origin)=>fetch(origin+route,data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','Origin':site,'X-ADE-Token':key??''},body:JSON.stringify(data)});

@@ -13,7 +13,14 @@ The workbench does not receive or store API keys itself; Pi uses your own
 configured provider. A model provider can receive prompts and any repository
 content the model reads, so only use suitable repositories and providers.
 
-From the Vagrant checkout:
+From the Vagrant checkout, prepare the [shadcn workbench](ui/README.md):
+
+```sh
+npm --prefix ade/ui ci
+npm --prefix ade/ui run build
+```
+
+Then run:
 
 ```sh
 node ade/server.mjs /path/to/your/repository /path/to/another/repository
