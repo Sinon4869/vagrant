@@ -1,0 +1,32 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,mkdirSync,rmSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {git} from '../runtime.mjs';
+import {serve} from '../server.mjs';
+import {createPortfolio} from '../portfolio.mjs';
+import {cli} from '../cli.mjs';
+test('portfolio keeps repositories and CLI commits isolated',async t=>{
+ const tmp=mkdtempSync(join(tmpdir(),'vagrant-portfolio-'));
+ const paths=['alpha','beta'].map(n=>{
+  const p=join(tmp,n);mkdirSync(p);git(p,['init','-q','-b','main']);git(p,['config','user.name','Test']);git(p,['config','user.email','test@example.invalid']);
+  writeFileSync(join(p,'README.md'),n);git(p,['add','.']);git(p,['commit','-qm','initial']);return p;
+ });
+ const r=createPortfolio({paths:[...paths,paths[0]],home:join(tmp,'ade')});
+ const server=serve(r,0);await new Promise(resolve=>server.once('listening',resolve));
+ t.after(()=>{r.close();server.closeAllConnections();server.close();rmSync(tmp,{force:true,recursive:true});});
+ const out=[],opts={url:'http://127.0.0.1:'+server.address().port,print:x=>out.push(x)};
+ await cli(['repos'],opts);assert.equal(out.at(-1).length,2);const [a,b]=out.at(-1);
+ await cli(['create','First','main',a.id],opts);const wa=out.at(-1);
+ await cli(['create','Second','main',b.id],opts);const wb=out.at(-1);
+ assert.equal(wa.repo,a.id);assert.equal(wb.repo,b.id);
+ writeFileSync(join(wb.path,'README.md'),'reviewed only in beta\n');
+ await cli(['diff',wb.id],opts);const stamp=out.at(-1).split(' ').at(-1);
+ await cli(['commit',wb.id,stamp,'docs: beta'],opts);
+ assert.equal(git(wb.path,['show','HEAD:README.md']),'reviewed only in beta\n');
+ assert.equal(git(wa.path,['show','HEAD:README.md']),'alpha');
+ assert.equal(git(paths[1],['show','HEAD:README.md']),'beta');
+ await cli(['list'],opts);assert.equal(out.at(-1).length,2);
+ await assert.rejects(cli(['list'],{...opts,url:'https://test.invalid'}),/127\.0\.0\.1/);
+});

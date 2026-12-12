@@ -35,6 +35,24 @@ test('stop, persisted history, same Pi session on restart, and provider errors',
  const dir=join(home,'sessions',w.id);assert.deepEqual(readdirSync(dir),['fixture.jsonl']);assert.equal(readFileSync(join(dir,'fixture.jsonl'),'utf8'),'first\nsecond\n');
  second.prompt(w.id,'fail');await state(second,w.id,'failed');assert.match(second.detail(w.id).events.at(-1).text,/provider failed/);
 });
+test('archives without deleting worktree and blocks secret-like files from review',async t=>{
+ const {open}=fixture(t),r=open(),w=r.create('Archive');
+ assert.equal(r.archive(w.id,true).archived,true);
+ assert.throws(()=>r.prompt(w.id,'not while archived'),{status:409});
+ assert.equal(readFileSync(join(w.path,'README.md'),'utf8'),'original\n');
+ assert.equal(r.archive(w.id,false).archived,false);
+ writeFileSync(join(w.path,'.env.local'),'TEST_FIXTURE=placeholder\n');
+ assert.throws(()=>r.review(w.id),{status:409});
+});
+test('hands off a saved Pi session and blocks the workbench until explicit return',async t=>{
+ const {open}=fixture(t),r=open(),w=r.create('Handoff');
+ await assert.rejects(r.handoff(w.id),{status:409});
+ r.prompt(w.id,'first');await state(r,w.id,'review');
+ const h=await r.handoff(w.id);assert.equal(h.cwd,w.path);assert(h.session.endsWith('fixture.jsonl'));
+ assert.equal(h.workspace.handedOff,true);assert.throws(()=>r.prompt(w.id,'should not run'),{status:409});
+ assert.equal(r.returnControl(w.id).handedOff,false);
+ r.prompt(w.id,'second');await state(r,w.id,'review');
+});
 test('HTTP workbench requires same-origin mutations, sends SSE replay, and rejects nonexistent projects',async t=>{
  const {open}=fixture(t),r=open(),s=serve(r,0);await new Promise(resolve=>s.once('listening',resolve));
  t.after(()=>{s.closeAllConnections();s.close();});

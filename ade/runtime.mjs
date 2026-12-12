@@ -1,6 +1,6 @@
 import {spawn, execFileSync} from 'node:child_process';
 import {createHash, randomBytes} from 'node:crypto';
-import {existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync} from 'node:fs';
 import {join, basename} from 'node:path';
 import {tmpdir} from 'node:os';
 import {StringDecoder} from 'node:string_decoder';
@@ -14,13 +14,16 @@ const id=()=>randomBytes(8).toString('hex');
 function invalid(m,status=400){throw Object.assign(new Error(m),{status});}
 export function patchOf(path){
  const head=git(path,['rev-parse','HEAD']).trim();
+ const changes=git(path,['status','--porcelain=v1','-z','--untracked-files=all','--no-renames']).split('\0').filter(Boolean).map(e=>e.slice(3));
+ const sensitive=changes.some(name=>name.split('/').some(part=>/^(?:\.env(?:\.|$)|id_(?:rsa|ed25519|ecdsa)(?:\.|$)|credentials(?:\.|$))|\.(?:pem|key|p12|pfx)$/i.test(part)&&!/^\.env\.(?:example|sample|template)$/i.test(part)));
+ if(sensitive)invalid('An environment or credential-like file changed. Exclude it before opening a combined review.',409);
  const tmp=mkdtempSync(join(tmpdir(),'vagrant-review-'));
  try{
   const env={GIT_INDEX_FILE:join(tmp,'index')};
   git(path,['read-tree',head],env);
   git(path,['add','-A','--','.'],env);
   const tree=git(path,['write-tree'],env).trim();
-  const diff=git(path,['diff','--cached','--no-renames','--no-ext-diff','--no-textconv','--binary',head,'--'],env);
+  const diff=git(path,['diff','--cached','--no-renames','--no-ext-diff','--no-textconv','--binary','--src-prefix=a/','--dst-prefix=b/','--output-indicator-new=+','--output-indicator-old=-','--output-indicator-context= ',head,'--'],env);
   const summary=git(path,['diff','--cached','--no-renames','--name-status',head,'--'],env).trim();
   const staged=git(path,['diff','--cached','--name-status',head,'--']).trim();
   if(staged)invalid('Unstage existing Git changes first; this view reviews the complete working copy.',409);
@@ -35,11 +38,21 @@ export function createRuntime({root,home,pi='pi',model='',maxJobs=4,timeoutMs=15
  const state=join(home,'state.json'), worktrees=join(home,'worktrees'), sessions=join(home,'sessions');
  mkdirSync(worktrees,{recursive:true,mode:0o700});mkdirSync(sessions,{recursive:true,mode:0o700});
  let tasks=existsSync(state)?JSON.parse(readFileSync(state,'utf8')):[];
- const processes=new Map(), watchers=new Map(), globalWatchers=new Set();
+ const processes=new Map(), watchers=new Map(), globalWatchers=new Set(),handoffs=new Set();
  const save=()=>{writeFileSync(state+'.tmp',JSON.stringify(tasks),{mode:0o600});renameSync(state+'.tmp',state);};
  const find=k=>tasks.find(t=>t.id===k)??invalid('Workspace not found.',404);
- const view=t=>({id:t.id,title:t.title,branch:t.branch,path:t.path,base:t.base,status:t.status,updated:t.updated,commit:t.commit??null});
+ const view=t=>({id:t.id,title:t.title,branch:t.branch,path:t.path,base:t.base,status:t.status,updated:t.updated,commit:t.commit??null,handedOff:Boolean(t.handedOff),archived:Boolean(t.archived)});
  const list=()=>tasks.map(view);
+ function workspaceContext(key){
+  const t=find(key),expected=join(worktrees,t.id);
+  if(t.path!==expected)invalid('Stored worktree path is invalid.',409);
+  try{
+   if(realpathSync(t.path)!==expected||realpathSync(git(t.path,['rev-parse','--show-toplevel']).trim())!==expected)throw Error();
+   const common=(p)=>realpathSync(git(p,['rev-parse','--path-format=absolute','--git-common-dir']).trim());
+   if(common(t.path)!==common(root))throw Error();
+  }catch{invalid('Worktree is missing or detached from the configured repository.',409);}
+  return {root,worktreeRoot:worktrees,path:expected};
+ }
  function publish(t,kind,text=''){
   t.updated=now();const entry={seq:(t.events.at(-1)?.seq??0)+1,at:t.updated,kind,text:clip(text,14000)};
   t.events.push(entry);if(t.events.length>500)t.events.splice(0,t.events.length-500);
@@ -63,9 +76,10 @@ export function createRuntime({root,home,pi='pi',model='',maxJobs=4,timeoutMs=15
   tasks.unshift(t);publish(t,'state','Workspace created on '+base.slice(0,9));return view(t);
  }
  function live(t){if(active.has(t.status))invalid('Stop or wait for Pi before committing.',409);}
- function review(key){const t=find(key);return patchOf(t.path);}
+ function review(key){return patchOf(workspaceContext(key).path);}
  function commit(key,body){
-  const t=find(key);live(t);
+  const t=find(key);workspaceContext(key);live(t);
+  if(t.handedOff||t.archived)invalid('Return control or restore the workspace before committing.',409);
   const message=typeof body.message==='string'?body.message.trim():'';
   if(!message||message.length>160)invalid('Enter a commit message (max 160 characters).');
   if(git(t.path,['symbolic-ref','--quiet','--short','HEAD']).trim()!==t.branch)invalid('Workspace is no longer on its ADE branch.',409);
@@ -134,7 +148,9 @@ export function createRuntime({root,home,pi='pi',model='',maxJobs=4,timeoutMs=15
   const cmd=id();p.child.stdin.write(JSON.stringify({id:cmd,type,...extra})+'\n');return cmd;
  }
  function prompt(key,message){
-  const t=find(key);live(t);
+  const t=find(key);workspaceContext(key);live(t);
+  if(t.handedOff)invalid('Return control from the Pi terminal first.',409);
+  if(t.archived)invalid('Restore the workspace before starting Pi.',409);
   if(typeof message!=='string'||!message.trim()||message.length>24_000)invalid('Enter a task prompt (max 24,000 characters).');
   const p=processFor(t);p.error=null;t.status='starting';publish(t,'user',message.trim());
   p.prompt=send(p,'prompt',{message:message.trim()});
@@ -147,6 +163,33 @@ export function createRuntime({root,home,pi='pi',model='',maxJobs=4,timeoutMs=15
   clearTimeout(p.timer);p.timer=setTimeout(()=>{p.child.kill('SIGTERM');setTimeout(()=>p.child.kill('SIGKILL'),1500).unref();},4500);p.timer.unref();
   return view(t);
  }
+
+ async function handoff(key){
+  const t=find(key);workspaceContext(key);live(t);
+  if(t.archived)invalid('Restore the workspace before handing off Pi.',409);
+  if(handoffs.has(key))invalid('Handoff already in progress.',409);
+  const dir=join(sessions,t.id);
+  const files=existsSync(dir)?readdirSync(dir,{withFileTypes:true}).filter(f=>f.isFile()&&f.name.endsWith('.jsonl')).map(f=>join(dir,f.name)).sort((a,b)=>statSync(b).mtimeMs-statSync(a).mtimeMs):[];
+  if(!files.length)invalid('Run Pi in this workspace before handing off its conversation.',409);
+  handoffs.add(key);t.handedOff=true;publish(t,'state','Pi conversation reserved for the human terminal.');
+  const p=processes.get(key);
+  try{if(p){
+   try{await new Promise((ok,fail)=>{const timer=setTimeout(()=>{p.child.kill('SIGKILL');fail(Error('Pi did not exit cleanly. Try again once it exits.'));},3000);p.child.once('close',()=>{clearTimeout(timer);ok();});p.child.stdin.end();});}
+   catch(e){t.handedOff=false;publish(t,'diagnostic',e.message);throw e;}
+  }
+  return {workspace:view(t),session:files[0],cwd:t.path};
+  }finally{handoffs.delete(key);}
+ }
+ function returnControl(key){
+  if(handoffs.has(key))invalid('Wait for terminal handoff to finish.',409);
+  const t=find(key);workspaceContext(key);t.handedOff=false;publish(t,'state','Control returned to the ADE.');return view(t);
+ }
+ function archive(key,value){
+  const t=find(key);live(t);
+  if(typeof value!=='boolean')invalid('Specify whether to archive or restore.');
+  if(t.handedOff)invalid('Return control from the Pi terminal first.',409);
+  t.archived=value;publish(t,'state',value?'Workspace archived. Files and Git branch were kept.':'Workspace restored.');return view(t);
+ }
  function watch(key,fn){const t=find(key);if(!watchers.has(key))watchers.set(key,new Set());const group=watchers.get(key);group.add(fn);return ()=>{group.delete(fn);if(!group.size)watchers.delete(key);};}
- return {root,name:basename(root),watchAll(fn){globalWatchers.add(fn);return ()=>globalWatchers.delete(fn);},list,create,review,commit,prompt,abort,watch,detail:key=>{const t=find(key);return {workspace:view(t),events:t.events.slice()};},close:()=>{for(const p of processes.values()){p.child.stdin.end();p.child.kill('SIGTERM');}}};
+ return {root,home,name:basename(root),workspaceContext,watchAll(fn){globalWatchers.add(fn);return ()=>globalWatchers.delete(fn);},list,create,review,commit,prompt,abort,handoff,returnControl,archive,watch,detail:key=>{const t=find(key);return {workspace:view(t),events:t.events.slice()};},close:()=>{for(const p of processes.values()){p.child.stdin.end();p.child.kill('SIGTERM');}}};
 }

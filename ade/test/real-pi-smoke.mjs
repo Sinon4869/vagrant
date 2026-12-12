@@ -32,5 +32,11 @@ try{
  assert.deepEqual(sawTools,['edit','read','write']);
  assert.equal(readFileSync(join(w.path,'result.txt'),'utf8'),'from-real-pi\n');
  assert.match(rt.review(w.id).diff,/\+from-real-pi/);
- assert.equal(calls,2);console.log('PASS: official Pi 1.10.0 RPC + local model fixture + real write tool + review.');
+ assert.equal(calls,2);
+ const handoff=await rt.handoff(w.id);
+ assert.equal(handoff.workspace.handedOff,true);assert(handoff.session.endsWith('.jsonl'));
+ rt.returnControl(w.id);rt.prompt(w.id,'Continue the same session.');
+ for(let i=0;i<120;i++){status=rt.detail(w.id).workspace.status;if(['review','failed','interrupted'].includes(status))break;await new Promise(r=>setTimeout(r,75));}
+ assert.equal(status,'review');assert.equal(calls,3);
+ console.log('PASS: official Pi RPC, local model fixture, write, review, and handoff/resume.');
 }finally{rt.close();model.closeAllConnections();model.close();setTimeout(()=>rmSync(t,{force:true,recursive:true}),300).unref();}

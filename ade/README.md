@@ -16,7 +16,7 @@ content the model reads, so only use suitable repositories and providers.
 From the Vagrant checkout:
 
 ```sh
-node ade/server.mjs /path/to/your/repository
+node ade/server.mjs /path/to/your/repository /path/to/another/repository
 ```
 
 Open http://127.0.0.1:4312. Create a workspace from a branch/tag/commit, enter a
@@ -28,7 +28,7 @@ name and email. Vagrant does not push, merge, or open PRs itself.
 - `VAGRANT_PI_BIN`: path to the Pi binary, default `pi` on PATH.
 - `VAGRANT_PI_MODEL`: optional Pi model selector, e.g. a configured `provider/model`.
 - `VAGRANT_ADE_HOME`: private state directory; defaults under `~/.vagrant-ade/`.
-  Keep it outside your repository and use a separate directory per repository.
+  Keep it outside configured repositories. Workspaces and sessions are stored in separate repository subdirectories. A legacy custom directory with state.json is still accepted for its single repository.
 - `PORT`: local port, default 4312. Use the exact `127.0.0.1` URL printed at startup.
 
 ## What it takes from other products
@@ -55,10 +55,69 @@ state off the public network. Do not run two workbench processes against the
 same state directory.
 
 This branch rewrites the primary entry point and keeps the legacy Next.js
-app available via `pnpm dev:legacy`. The new runtime does not migrate the old
-project database. Not shipped here: native desktop packaging, SSH and cloud
-workspaces, embedded terminal/editor/preview, multiple repository tabs, and
-first-class PR/issue management. Full Orca parity is not claimed.
+app available via `pnpm dev:legacy`. It does not migrate the legacy Next.js
+database. Consult the [Orca capability checklist](PARITY.md) for verified
+coverage and remaining gaps.
+
+## Developer desktop launcher
+
+The same workbench can run in a desktop window (requires Node.js and Electron's
+supported OS dependencies):
+
+```sh
+npm ci --prefix ade/desktop
+npm --prefix ade/desktop start -- /path/to/repository
+```
+
+With no repository argument, the launcher opens a folder picker. It grants no
+native APIs to the web renderer, denies new windows and browser permission
+requests, and does not allow navigation out of its own loopback service.
+This is a development launcher, not a signed installer or a native mobile app.
+
+## Terminal handoff
+
+Stop the Pi run or wait for it to finish, then choose **切到 Pi 终端**.
+The workbench releases the session and copies a command to open the
+same Pi session file. Close the external Pi session before returning control.
+Run the command on the same machine that hosts the workbench. The human shell
+pane is not exposed to Pi. Linux uses a real PTY when util-linux script is
+available; on other hosts the pane is a labeled, line-oriented Bash pipe.
+The browser pane does not emulate full-screen TUIs. Set `VAGRANT_DISABLE_TERMINAL=1` when you do not need it.
+
+## CLI and user-managed remote host
+
+Run `node ade/cli.mjs help`. To commit from the CLI, first run `diff ID`
+and explicitly pass the returned review stamp to `commit ID STAMP MESSAGE`.
+
+On a trusted host where Vagrant, Git and Pi are already configured, run the
+following **on that host** using the paths that exist there:
+
+```sh
+PORT=4312 node ade/server.mjs /path/to/repository
+```
+
+On your development computer, connect with your existing SSH account:
+
+```sh
+ssh -N -L 127.0.0.1:4312:127.0.0.1:4312 your-host
+```
+
+Open `http://127.0.0.1:4312` on your development computer. Keep the port
+local-only on both ends and use the same number in the tunnel. Do not put the
+service directly on the internet or behind a public reverse proxy: it assumes
+a trusted single-user machine. This recipe does not create servers, open public
+ports, store SSH keys or verify the remote environment. Mobile access requires
+an authorized local route and is not an app or push-notification integration.
+
+## Local design capture extension
+
+A separate Chromium developer extension is in `ade/design-extension`.
+It is not preinstalled. If you choose to load this reviewed source as an
+unpacked local extension, open your own localhost preview and invoke it only
+on the current tab. Select one element, reopen the popup, then copy its
+selector, size and allowed CSS values. It has no background access, network
+transfer, form-field capture or agent-controlled browser actions. This is
+not a replacement for Orca's integrated browser and live inspector.
 
 ## Verify
 
@@ -67,6 +126,6 @@ node --test ade/test/*.test.mjs
 node ade/test/real-pi-smoke.mjs
 ```
 
-The first suite uses a deterministic CLI fixture. The second exercises the
+The test suite exercises both the HTTP workflow and deterministic local fixtures. The second exercises the
 actual installed Pi binary against an isolated, synthetic repository and a
 local model-protocol fixture; it does not use real provider credentials.
