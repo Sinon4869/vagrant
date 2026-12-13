@@ -27,6 +27,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: '24'
+          package-manager-cache: false
       - uses: actions/setup-go@v6
         with:
           go-version: '1.27.5'
@@ -79,6 +80,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: '24'
+          package-manager-cache: false
       - uses: actions/download-artifact@v5
         with:
           name: verified-desktop-builds
