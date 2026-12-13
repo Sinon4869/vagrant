@@ -125,3 +125,55 @@ test('GitHub remote parsing rejects credentials, redirects, raw traversal and en
   'https://github.com/a/--help@b','ssh://git@enterprise.example/a/b','ssh://git@github.com:22/a/b','file:///a/b'])
   assert.equal(parseGitHubRemote(bad),null,bad);
 });
+
+test('CI reads exact fresh PR head, separates provider coverage and does not imply local verification',async t=>{
+ const {runtime,root,home}=fixture(t),w=runtime.create('Review CI');
+ git(root,['remote','add','origin','https://github.com/Owner/repo.git']);
+ const calls=[],head=w.base,other='a'.repeat(40);
+ let mode='ok',remoteHead=head;
+ const execute=async(_bin,args)=>{
+  assert.deepEqual(args.slice(0,5),['api','--hostname','github.com','--method','GET']);
+  const path=args.at(-1);calls.push(path);
+  const response=value=>({stdout:JSON.stringify(value)});
+  if(path==='/repos/Owner/repo/pulls/17')return response({number:17,title:'CI fixture',state:'open',head:{sha:remoteHead,ref:'work',repo:{full_name:mode==='fork'?'Elsewhere/repo':'Owner/repo'}}});
+  if(path==='/repos/Owner/repo/commits/'+remoteHead+'/check-runs?filter=latest&per_page=30'){
+   return response({total_count:32,check_runs:[
+    {name:'Build',head_sha:remoteHead,status:'completed',conclusion:'success',app:{slug:'github-actions'},details_url:'https://outside.invalid'},
+    {name:'Lint',head_sha:remoteHead,status:'in_progress',conclusion:'success'},
+    {name:'Integration',head_sha:remoteHead,status:'completed',conclusion:'failure'},
+    {name:'Stale green',head_sha:other,status:'completed',conclusion:'success'},
+   ]});
+  }
+  if(path==='/repos/Owner/repo/commits/'+remoteHead+'/status?per_page=30'){
+   if(mode==='partial')throw Object.assign(Error('request failure with secret token'),{stderr:'not for display'});
+   return response({sha:mode==='wrong-status'?'b'.repeat(40):remoteHead,total_count:1,statuses:[{context:'legacy/build',state:'pending',target_url:'javascript:ignored()'}]});
+  }
+  assert.fail('Unexpected request: '+path);
+ };
+ const api=createReviewTools({runtime,home,execute});
+ const check=()=>api.action(w.id,{action:'github-checks',kind:'pr',number:17,sha:other,repo:'ignored/else',method:'POST'});
+ assert.equal((await api.action(w.id,{action:'list'})).github.slug,'Owner/repo');
+ assert.equal(calls.length,0);
+ await assert.rejects(api.action(w.id,{action:'github-checks',kind:'issue',number:17}),{status:400});
+ const first=await check();
+ assert.deepEqual(calls,['/repos/Owner/repo/pulls/17','/repos/Owner/repo/commits/'+head+'/check-runs?filter=latest&per_page=30','/repos/Owner/repo/commits/'+head+'/status?per_page=30']);
+ assert.equal(first.head,head);assert.equal(first.localHead,head);assert.equal(first.relation,'same');
+ assert.equal(first.fork,false);assert.equal(first.checks.total,32);assert.equal(first.checks.limited,true);
+ assert.deepEqual(first.checks.rows.map(x=>[x.name,x.status,x.conclusion]),[['Build','completed','success'],['Lint','in_progress',null],['Integration','completed','failure']]);
+ assert.deepEqual(first.statuses.rows,[{name:'legacy/build',status:'pending',conclusion:null}]);
+ assert.doesNotMatch(JSON.stringify(first),/outside.invalid|javascript:/);
+ writeFileSync(join(w.path,'base.txt'),'dirty snapshot\n');
+ mode='fork';
+ const dirty=await check();assert.equal(dirty.relation,'dirty');assert.equal(dirty.fork,true);
+ mode='partial';remoteHead='c'.repeat(40);
+ const partial=await check();assert.equal(partial.relation,'different');assert.equal(partial.localHead,head);
+ assert.equal(partial.statuses.availability,'unavailable');assert.equal(partial.checks.rows.length,3);
+ assert.doesNotMatch(JSON.stringify(partial),/secret|not for display/);
+ mode='wrong-status';
+ assert.equal((await check()).statuses.availability,'invalid');
+ remoteHead='invalid head /../';
+ const before=calls.length;
+ await assert.rejects(check(),{status:502});
+ assert.equal(calls.length,before+1);
+ assert.equal(git(w.path,['rev-parse','HEAD']).trim(),head);
+});

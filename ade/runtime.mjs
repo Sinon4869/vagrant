@@ -1,9 +1,10 @@
 import {spawn, execFileSync} from 'node:child_process';
 import {createHash, randomBytes} from 'node:crypto';
 import {existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync} from 'node:fs';
-import {join, basename} from 'node:path';
+import {join, basename, relative, isAbsolute, sep} from 'node:path';
 import {tmpdir} from 'node:os';
 import {StringDecoder} from 'node:string_decoder';
+import {createWorkCards} from './work-card.mjs';
 
 const limit=3*1024*1024, active=new Set(['starting','running','stopping']);
 export const git=(cwd,args,env={})=>execFileSync('git',['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false',...args],{cwd,encoding:'utf8',maxBuffer:limit,timeout:20000,stdio:['ignore','pipe','pipe'],env:{...process.env,GIT_OPTIONAL_LOCKS:'0',GIT_TERMINAL_PROMPT:'0',...env}});
@@ -12,6 +13,11 @@ const clip=(x,n=8000)=>String(x??'').slice(0,n);
 const now=()=>new Date().toISOString();
 const id=()=>randomBytes(8).toString('hex');
 function invalid(m,status=400){throw Object.assign(new Error(m),{status});}
+export function validateArchiveBatch(ids,value){
+ if(typeof value!=='boolean'||!Array.isArray(ids)||ids.length<1||ids.length>30||
+   ids.some(key=>typeof key!=='string'||!/^[a-f0-9]{16}$/.test(key))||new Set(ids).size!==ids.length)
+  invalid('请选择同一仓库的 1 至 30 个不同工作区，并指定归档或恢复。');
+}
 export function patchOf(path){
  const head=git(path,['rev-parse','HEAD']).trim();
  const changes=git(path,['status','--porcelain=v1','-z','--untracked-files=all','--no-renames']).split('\0').filter(Boolean).map(e=>e.slice(3));
@@ -31,17 +37,23 @@ export function patchOf(path){
  }finally{rmSync(tmp,{recursive:true,force:true});}
 }
 
-export function createRuntime({root,home,pi='pi',model='',maxJobs=4,timeoutMs=15*60_000}){
+export function createRuntime({root,home,pi='pi',piArgs=[],model='',maxJobs=4,timeoutMs=15*60_000}){
  root=realpathSync(git(realpathSync(root),['rev-parse','--show-toplevel']).trim());
  mkdirSync(home,{recursive:true,mode:0o700});home=realpathSync(home);
- if(home===root||home.startsWith(root+'/'))invalid('Keep ADE data outside the repository.');
+ const fromRepo=relative(root,home);
+ if(!fromRepo||(!isAbsolute(fromRepo)&&fromRepo!=='..'&&!fromRepo.startsWith('..'+sep)))invalid('Keep ADE data outside the repository.');
  const state=join(home,'state.json'), worktrees=join(home,'worktrees'), sessions=join(home,'sessions');
  mkdirSync(worktrees,{recursive:true,mode:0o700});mkdirSync(sessions,{recursive:true,mode:0o700});
  let tasks=existsSync(state)?JSON.parse(readFileSync(state,'utf8')):[];
  const processes=new Map(), watchers=new Map(), globalWatchers=new Set(),handoffs=new Set();
- const save=()=>{writeFileSync(state+'.tmp',JSON.stringify(tasks),{mode:0o600});renameSync(state+'.tmp',state);};
+ const cards=createWorkCards(home);
+ const save=(records=tasks)=>{
+  const tmp=state+'.'+randomBytes(6).toString('hex')+'.tmp';
+  try{writeFileSync(tmp,JSON.stringify(records),{mode:0o600,flag:'wx'});renameSync(tmp,state);}
+  finally{rmSync(tmp,{force:true});}
+ };
  const find=k=>tasks.find(t=>t.id===k)??invalid('Workspace not found.',404);
- const view=t=>({id:t.id,title:t.title,branch:t.branch,path:t.path,base:t.base,status:t.status,updated:t.updated,commit:t.commit??null,handedOff:Boolean(t.handedOff),archived:Boolean(t.archived)});
+ const view=t=>({id:t.id,title:t.title,branch:t.branch,path:t.path,base:t.base,status:t.status,updated:t.updated,commit:t.commit??null,handedOff:Boolean(t.handedOff),archived:Boolean(t.archived),card:cards.get(t.id)});
  const list=()=>tasks.map(view);
  function workspaceContext(key){
   const t=find(key),expected=join(worktrees,t.id);
@@ -53,13 +65,19 @@ export function createRuntime({root,home,pi='pi',model='',maxJobs=4,timeoutMs=15
   }catch{invalid('Worktree is missing or detached from the configured repository.',409);}
   return {root,worktreeRoot:worktrees,path:expected};
  }
- function publish(t,kind,text=''){
-  t.updated=now();const entry={seq:(t.events.at(-1)?.seq??0)+1,at:t.updated,kind,text:clip(text,14000)};
-  t.events.push(entry);if(t.events.length>500)t.events.splice(0,t.events.length-500);
+ function eventRecord(t,kind,text,at=now()){
+  const entry={seq:(t.events.at(-1)?.seq??0)+1,at,kind,text:clip(text,14000)};
+  const events=[...t.events,entry].slice(-500);
   // Bound stored content even during a long/verbose session.
-  while(t.events.reduce((n,e)=>n+e.text.length,0)>400_000)t.events.shift();
-  save();
-  for(const fn of watchers.get(t.id)??[])fn(entry,view(t));
+  let total=events.reduce((n,e)=>n+e.text.length,0);
+  while(total>400_000)total-=events.shift().text.length;
+  return {entry,events,updated:at};
+ }
+ function emit(t,entry){const w=view(t);for(const fn of watchers.get(t.id)??[])fn(entry,w);}
+ function publish(t,kind,text=''){
+  const {entry,events,updated}=eventRecord(t,kind,text);
+  Object.assign(t,{events,updated});save();
+  emit(t,entry);
   if(kind!=='assistant')for(const fn of globalWatchers)fn(view(t));
  }
  for(const t of tasks)if(active.has(t.status)){t.status='interrupted';publish(t,'state','The ADE restarted; reopen the saved Pi session to continue.');}
@@ -77,7 +95,7 @@ export function createRuntime({root,home,pi='pi',model='',maxJobs=4,timeoutMs=15
  }
  function live(t){if(active.has(t.status))invalid('Stop or wait for Pi before committing.',409);}
  function review(key){return patchOf(workspaceContext(key).path);}
- function commit(key,body){
+ function commit(key,body,verify){
   const t=find(key);workspaceContext(key);live(t);
   if(t.handedOff||t.archived)invalid('Return control or restore the workspace before committing.',409);
   const message=typeof body.message==='string'?body.message.trim():'';
@@ -85,6 +103,7 @@ export function createRuntime({root,home,pi='pi',model='',maxJobs=4,timeoutMs=15
   if(git(t.path,['symbolic-ref','--quiet','--short','HEAD']).trim()!==t.branch)invalid('Workspace is no longer on its ADE branch.',409);
   const last=patchOf(t.path);if(body.stamp!==last.stamp)invalid('Changes moved since review. Refresh the diff and review again.',409);
   if(!last.summary)invalid('No changes to commit.',409);
+  verify?.(last.tree);
   const next=git(t.path,['commit-tree',last.tree,'-p',last.head,'-m',message]).trim();
   git(t.path,['update-ref','-m','Vagrant ADE reviewed snapshot','refs/heads/'+t.branch,next,last.head]);
   t.commit=next;
@@ -102,7 +121,7 @@ export function createRuntime({root,home,pi='pi',model='',maxJobs=4,timeoutMs=15
   const args=['--mode','rpc','--session-dir',dir,'--tools','read,edit,write','--no-extensions','--no-skills','--no-prompt-templates','--no-mcp','--no-context-files'];
   if(readdirSync(dir).some(x=>x.endsWith('.jsonl')))args.push('--continue');
   if(model)args.push('--model',model);
-  const child=spawn(pi,args,{cwd:t.path,stdio:['pipe','pipe','pipe'],shell:false});
+  const child=spawn(pi,[...piArgs,...args],{cwd:t.path,stdio:['pipe','pipe','pipe'],shell:false});
   const p={task:t,child,timer:null,buffer:'',closing:false,prompt:null,abort:null};
   processes.set(t.id,p);
   const finish=(status,msg)=>{
@@ -184,12 +203,40 @@ export function createRuntime({root,home,pi='pi',model='',maxJobs=4,timeoutMs=15
   if(handoffs.has(key))invalid('Wait for terminal handoff to finish.',409);
   const t=find(key);workspaceContext(key);t.handedOff=false;publish(t,'state','Control returned to the ADE.');return view(t);
  }
- function archive(key,value){
-  const t=find(key);live(t);
-  if(typeof value!=='boolean')invalid('Specify whether to archive or restore.');
-  if(t.handedOff)invalid('Return control from the Pi terminal first.',409);
-  t.archived=value;publish(t,'state',value?'Workspace archived. Files and Git branch were kept.':'Workspace restored.');return view(t);
+ function archiveMany(keys,value,allowUnchanged=false){
+  validateArchiveBatch(keys,value);
+  const selected=keys.map(find);
+  const next=new Map(),at=now(),message=value?'Workspace archived. Files and Git branch were kept.':'Workspace restored.';
+  for(const t of selected){
+   if(active.has(t.status)||t.handedOff||handoffs.has(t.id))
+    invalid('工作区「'+t.title+'」仍在运行或由终端接管；本次未改动任何工作区。',409);
+   if(Boolean(t.archived)===value){
+    if(!allowUnchanged)invalid('工作区「'+t.title+'」的归档状态已变化；请重新选择。',409);
+    continue;
+   }
+   if(!value)workspaceContext(t.id);
+   const {entry,events,updated}=eventRecord(t,'state',message,at);
+   next.set(t.id,{entry,state:{archived:value,events,updated}});
+  }
+  const views=selected.map(t=>view(next.has(t.id)?{...t,...next.get(t.id).state}:t));
+  if(next.size){
+   // Persist all states together before touching live task objects or notifying listeners.
+   save(tasks.map(t=>next.has(t.id)?{...t,...next.get(t.id).state}:t));
+   for(const t of selected)if(next.has(t.id))Object.assign(t,next.get(t.id).state);
+   const notify=(fn,...args)=>{try{fn(...args);}catch{/* a closed subscriber cannot invalidate persisted state */}};
+   selected.forEach((t,index)=>{
+    if(next.has(t.id))for(const fn of watchers.get(t.id)??[])notify(fn,next.get(t.id).entry,views[index]);
+   });
+   for(const fn of globalWatchers)notify(fn,views[0]);
+  }
+  return views;
+ }
+ function archive(key,value){return archiveMany([key],value,true)[0];}
+ function updateCard(key,body){
+  const t=find(key),result=cards.update(t.id,body),w=view(t);
+  if(result.changed)for(const fn of globalWatchers)fn(w);
+  return w;
  }
  function watch(key,fn){const t=find(key);if(!watchers.has(key))watchers.set(key,new Set());const group=watchers.get(key);group.add(fn);return ()=>{group.delete(fn);if(!group.size)watchers.delete(key);};}
- return {root,home,name:basename(root),workspaceContext,watchAll(fn){globalWatchers.add(fn);return ()=>globalWatchers.delete(fn);},list,create,review,commit,prompt,abort,handoff,returnControl,archive,watch,detail:key=>{const t=find(key);return {workspace:view(t),events:t.events.slice()};},close:()=>{for(const p of processes.values()){p.child.stdin.end();p.child.kill('SIGTERM');}}};
+ return {root,home,name:basename(root),workspaceContext,watchAll(fn){globalWatchers.add(fn);return ()=>globalWatchers.delete(fn);},list,create,review,commit,prompt,abort,handoff,returnControl,archive,archiveMany,updateCard,watch,detail:key=>{const t=find(key);return {workspace:view(t),events:t.events.slice()};},close:()=>{for(const p of processes.values()){p.child.stdin.end();p.child.kill('SIGTERM');}}};
 }

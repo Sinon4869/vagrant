@@ -1,9 +1,9 @@
 let token='';
-export async function api(path,body){
+export async function api(path,body,{signal}={}){
  const headers=body===undefined?{}:{'Content-Type':'application/json','X-ADE-Token':token};
- const response=await fetch(path,{...(body===undefined?{}:{method:'POST',headers,body:JSON.stringify(body)}),cache:'no-store',redirect:'error'});
+ const response=await fetch(path,{...(body===undefined?{}:{method:'POST',headers,body:JSON.stringify(body)}),cache:'no-store',redirect:'error',signal});
  const data=await response.json();
- if(!response.ok)throw new Error(data.error??('HTTP '+response.status));
+ if(!response.ok)throw Object.assign(new Error(data.error??('HTTP '+response.status)),{status:response.status});
  if(path==='/api/state')token=data.key;
  return data;
 }

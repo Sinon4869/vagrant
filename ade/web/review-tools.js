@@ -27,6 +27,41 @@ function lineName(anchor){
 }
 const displayPath=p=>String(p??'').replace(/[\p{Cc}\p{Cf}]/gu,c=>'\\u'+c.codePointAt(0).toString(16).padStart(4,'0'));
 
+const ciLabels={queued:'排队中',in_progress:'运行中',requested:'已请求',waiting:'等待中',pending:'待完成',success:'通过',
+ failure:'失败',error:'错误',neutral:'中性',cancelled:'已取消',skipped:'已跳过',timed_out:'超时',
+ action_required:'需处理',stale:'已过期',startup_failure:'启动失败',unknown:'未知'};
+function showCI(panel,result){
+ const detail=node('div','','review-ci');detail.setAttribute('aria-label','远端 CI 结果');
+ const label={same:'PR 提交与本地提交一致，查询时没有未提交差异。',
+  dirty:'PR 提交与本地提交一致，但远端 CI 不覆盖本地未提交改动。',
+  different:'PR 提交与本地 HEAD 不同，这些结果不能用于当前工作区。',
+  unknown:'无法核对本地快照，这些结果仅属于远端 PR 提交。'}[result.relation];
+ detail.append(node('p','CI 对应 PR 提交 '+result.head.slice(0,12)+(result.localHead?' · 本地 '+result.localHead.slice(0,12):'')),
+  node('p',label),node('p','查看时间：'+new Date(result.checkedAt).toLocaleString()));
+ if(result.fork!==false)detail.append(node('p','源分支可能在 fork 中；这里只显示目标仓库可见的检查。'));
+ for(const [name,source] of [['Checks',result.checks],['提交状态',result.statuses]]){
+  detail.append(node('strong',name));
+  if(source.availability!=='available'){
+   detail.append(node('p',source.availability==='invalid'?'暂未显示：GitHub 响应与本次提交不符或格式无法核实。':'查询不可用，不能视为通过。'));
+   continue;
+  }
+  if(source.limited)detail.append(node('p','报告 '+source.total+' 条，展示 '+source.rows.length+' 条；列表不完整。'));
+  if(!source.rows.length){
+   detail.append(node('p',source.total?'没有可核实的记录。':'没有返回记录。'));continue;
+  }
+  const rows=node('ul','','review-note-list');
+  for(const row of source.rows){
+   const value=row.conclusion??row.status,status=ciLabels[value]??ciLabels.unknown;
+   const item=node('li');item.dataset.ci=value;
+   item.append(node('span',row.name+(row.app?' ('+row.app+')':'')+' · '),node('strong',status));
+   rows.append(item);
+  }
+  detail.append(rows);
+ }
+ detail.append(node('p','远端 CI 与本机项目测试独立，也不代表满足合并规则。'));
+ panel.append(detail);
+}
+
 export function mountReviewTools({api,patchElement,commitMessage,promptMessage=document.getElementById('message')}){
  const root=node('div','','review-tools');patchElement.after(root);
  const notesPanel=section('行内批注'),draftPanel=section('提交与 PR 草稿'),githubPanel=section('GitHub 查询');
@@ -55,8 +90,9 @@ export function mountReviewTools({api,patchElement,commitMessage,promptMessage=d
  for(const [value,title] of [['issue','Issue'],['pr','PR']]){const option=node('option',title);option.value=value;ghKind.append(option);}
  ghNumber.required=true;ghNumber.inputMode='numeric';ghNumber.pattern='[1-9][0-9]{0,9}';ghNumber.maxLength=10;ghNumber.placeholder='例如 42';
  const ghSubmit=node('button','查询');ghSubmit.type='submit';
- ghForm.append(label('类型',ghKind),label('编号',ghNumber),ghSubmit);
- githubPanel.append(node('p','只查询 origin 对应仓库的元数据，需要本机 gh 已登录。'),ghRemote,ghForm,ghInfo,ghResult);
+ const ghChecks=button('查询 CI');ghChecks.hidden=true;
+ ghForm.append(label('类型',ghKind),label('编号',ghNumber),ghSubmit,ghChecks);
+ githubPanel.append(node('p','只读 origin 对应仓库；CI 在点击查询后读取。需要运行工作台的主机已登录 gh。'),ghRemote,ghForm,ghInfo,ghResult);
 
  let generation=0,workspace=null,patch=null,anchors=[],localNotes=[],remote=null,picked=null,marked=0,counts=new Map();
  let saving=false,drafting=false,looking=false,listing=0,context='';
@@ -71,6 +107,8 @@ export function mountReviewTools({api,patchElement,commitMessage,promptMessage=d
   sendToInput.disabled=!reviewing()||!current().length;
   reloadNotes.disabled=!workspace;
   ghSubmit.disabled=!remote||looking;
+  ghChecks.hidden=ghKind.value!=='pr';ghChecks.disabled=ghSubmit.disabled;
+  ghKind.disabled=ghNumber.disabled=looking;
   fillCommit.disabled=!commitMessage||!draftCommit.value.trim()||!reviewing()||draftOutput.hidden;
  }
  function syncMarkers(){
@@ -169,20 +207,28 @@ export function mountReviewTools({api,patchElement,commitMessage,promptMessage=d
    if(since(gen))report(draftInfo,'已复制 PR 标题和正文。');
   }catch{if(since(gen))report(draftInfo,'无法访问剪贴板，可以直接选择并复制输入框内容。');}
  };
- ghForm.onsubmit=async ev=>{
-  ev.preventDefault();if(!remote||looking)return;const gen=generation;looking=true;controls();
+ ghKind.onchange=()=>{ghResult.replaceChildren();report(ghInfo,'');controls();};
+ ghNumber.oninput=()=>{ghResult.replaceChildren();report(ghInfo,'');};
+ async function lookupGitHub(withChecks){
+  if(!remote||looking||!ghForm.reportValidity()||(withChecks&&ghKind.value!=='pr'))return;
+  const gen=generation;looking=true;controls();
   ghResult.replaceChildren();report(ghInfo,'查询中…');
   try{
-   const item=await api(endpoint(),{action:'github',kind:ghKind.value,number:Number(ghNumber.value)});
+   const result=await api(endpoint(),{action:withChecks?'github-checks':'github',kind:ghKind.value,number:Number(ghNumber.value)});
    if(since(gen)){
+    const item=withChecks?result.item:result;
     const link=node('a',(item.kind==='pr'?'PR':'Issue')+' #'+item.number+' · '+item.title);
     link.href=item.url;link.target='_blank';link.rel='noopener noreferrer';
     const description=[{open:'打开',closed:'关闭',merged:'已合并'}[item.state],item.draft?'草稿':'',item.author,item.head&&item.base?item.head+' → '+item.base:''].filter(Boolean).join(' · ');
-    ghResult.append(link,node('p',description));report(ghInfo,'');
+    ghResult.append(link,node('p',description));
+    if(withChecks)showCI(ghResult,result);
+    report(ghInfo,'');
    }
   }catch(e){if(since(gen))report(ghInfo,e.message);}
   finally{if(since(gen)){looking=false;controls();}}
- };
+ }
+ ghForm.onsubmit=ev=>{ev.preventDefault();void lookupGitHub(false);};
+ ghChecks.onclick=()=>void lookupGitHub(true);
  function resetLines(){marked=0;}
  return {
   update(nextWorkspace,nextPatch){

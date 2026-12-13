@@ -69,3 +69,28 @@ test('HTTP workbench requires same-origin mutations, sends SSE replay, and rejec
  assert.equal((await call('/api/workspaces/'+id+'/prompt',{message:'test'},key)).status,202);await state(r,id,'review');
  assert.match((await (await call('/api/workspaces/'+id+'/diff')).json()).diff,/\+test/);
 });
+
+test('SSE reconnect distinguishes replay, expired history and an invalid future cursor',async t=>{
+ const {home,open}=fixture(t),r=open(),a=r.create('Reconnect'),saved=JSON.parse(readFileSync(join(home,'state.json'),'utf8'));
+ // Simulate the retained window of a long session without generating unrelated model output.
+ saved[0].events=[{seq:40,kind:'state',text:'older output retained',at:a.updated},{seq:41,kind:'assistant',text:'latest output',at:a.updated}];
+ writeFileSync(join(home,'state.json'),JSON.stringify(saved));r.close();
+ const restored=open(),server=serve(restored,0,{frontend:'legacy'});await new Promise(ok=>server.once('listening',ok));
+ t.after(()=>{server.closeAllConnections();server.close();});
+ const base='http://127.0.0.1:'+server.address().port+'/api/workspaces/'+a.id+'/events';
+ async function frames(query,headers={}){
+  const res=await fetch(base+'?after='+query,{headers,signal:AbortSignal.timeout(10000)});
+  assert.equal(res.status,200);const reader=res.body.getReader(),decoder=new TextDecoder();let output='';
+  try{
+   while(!/event: synced\nid: 41\ndata: [^\n]+\n\n/.test(output)){
+    const {value,done}=await reader.read();if(done)break;output+=decoder.decode(value,{stream:true});
+   }
+   return Object.fromEntries([...output.matchAll(/event: (\w+)\nid: (\d+)\ndata: ([^\n]+)/g)].map(m=>[m[1],{id:Number(m[2]),...JSON.parse(m[3])}]));
+  }finally{await reader.cancel();}
+ }
+ const resume=await frames(0,{'Last-Event-ID':'40'});assert.deepEqual(resume.catchup.events.map(e=>e.seq),[41]);assert.equal(resume.synced.workspace.id,a.id);assert.equal(resume.synced.historyGap,true);
+ assert.equal((await frames(41)).catchup,undefined);
+ for(const before of ['2','99','bad','-1']){
+  const frame=await frames(before);assert.deepEqual(frame.reset.events.map(e=>e.seq),[40,41]);assert.equal(frame.reset.historyGap,true);assert.equal(frame.synced.id,41);
+ }
+});

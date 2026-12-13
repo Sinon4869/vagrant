@@ -22,3 +22,5 @@ select{background:#10141b;border-radius:8px;border:1px solid var(--line);padding
 .review-tool-status{color:var(--muted);font-size:12px}.review-draft-output{white-space:pre-wrap}.review-line-marker{margin-right:6px;padding:0 5px;font:11px ui-monospace,monospace}
 .archive-toggle{display:flex;align-items:center;padding:0 0 5px}.archive-toggle input{width:auto}
 #terminalPane{border:1px solid var(--line);border-radius:11px;background:var(--panel);padding:12px}.terminal-head,.terminal-actions,.terminal-form{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.terminal-head{justify-content:space-between}.terminal-output{background:#0d1119;padding:10px;min-height:260px;max-height:52vh;overflow:auto;white-space:pre-wrap;font:12px/1.48 ui-monospace,monospace}.terminal-notice,.terminal-status{color:var(--muted);font-size:12px}.terminal-form input{flex:1;min-width:150px}
+
+.review-ci{display:grid;gap:5px;margin-top:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px}.review-ci ul{margin:0;padding-left:16px;list-style:disc}

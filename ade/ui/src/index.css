@@ -46,3 +46,10 @@ body{margin:0;font:14px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI
 @media(max-width:760px){.layout{display:block}.sidebar{border-right:0;border-bottom:1px solid var(--border);padding:12px}.repo-scroll,.repo-scroll [data-slot=scroll-area-viewport]{max-height:40dvh;min-height:40px}.topbar{padding:0 9px}.identity>span{display:none}.workspace-head{display:grid}.head-actions{justify-content:flex-start}.message-scroll{height:35vh}}
 .ade-editor{--edit-bg:var(--background);--edit-soft:var(--muted-foreground)}
 .ade-editor .ade-editor-entry[aria-pressed=true]{background:var(--secondary);color:var(--secondary-foreground)}
+
+.review-ci{display:grid;gap:5px;margin-top:8px;padding:8px 10px;border:1px solid var(--border);border-radius:8px}.review-ci ul{margin:0;padding-left:16px;list-style:disc}.review-ci [data-ci=failure] strong,.review-ci [data-ci=error] strong,.review-ci [data-ci=timed_out] strong{color:var(--destructive)}
+
+.sidebar-work-stage{display:flex;gap:8px;align-items:center;justify-content:space-between;color:var(--muted-foreground);font-size:11px}.sidebar-work-stage select{min-width:0;border:1px solid var(--border);border-radius:6px;padding:3px 8px;background:var(--background);color:var(--foreground)}
+.work-card{margin-bottom:14px;border:1px solid var(--border);border-radius:9px;padding:9px 12px;background:var(--card)}.work-card-head,.work-card-head>div,.work-card-pin{display:flex;align-items:center;gap:7px}.work-card-head{justify-content:space-between;flex-wrap:wrap}.work-card-pin,.work-card-note{font-size:12px;color:var(--muted-foreground)}.work-card-note{margin-top:6px;white-space:pre-wrap;overflow-wrap:anywhere}
+
+.workspace-batch{display:flex;align-items:center;flex-wrap:wrap;gap:4px}.workspace-batch>p{width:100%;font-size:11px;color:var(--muted-foreground);padding:0 4px 3px}.workspace-batch-row{display:flex;align-items:center;min-width:0;gap:3px}.workspace-batch-row input{flex-shrink:0;accent-color:var(--primary)}.workspace-batch-row .workspace-row{flex:1}

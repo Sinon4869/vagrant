@@ -40,6 +40,27 @@ function ghView(data,{slug},kind,number){
   ...(ref?{draft:data.draft===true,base:ghString(data.base?.ref,160),head:ghString(data.head?.ref,160)}:{})};
 }
 
+const CI_PAGE=30;
+const githubSha=value=>typeof value==='string'&&/^[a-f0-9]{40}$/.test(value);
+const knownRunStatus=new Set(['queued','in_progress','requested','waiting','pending','completed']);
+const knownConclusion=new Set(['success','failure','neutral','cancelled','skipped','timed_out','action_required','stale','startup_failure']);
+function checkedSource(data,kind,head){
+ const run=kind==='checks',items=run?data?.check_runs:data?.statuses;
+ if(!Array.isArray(items)||!Number.isSafeInteger(data.total_count)||data.total_count<items.length||
+   (!run&&data.sha!==head))return {availability:'invalid',total:null,limited:false,rows:[]};
+ const rows=[];
+ for(const item of items.slice(0,CI_PAGE)){
+  if(run?item?.head_sha!==head:!item)continue;
+  const name=ghString(run?item.name:item.context,150);
+  if(!name)continue;
+  const status=run?(knownRunStatus.has(item.status)?item.status:'unknown'):
+   (['success','failure','pending','error'].includes(item.state)?item.state:'unknown');
+  const conclusion=run&&status==='completed'?(knownConclusion.has(item.conclusion)?item.conclusion:'unknown'):null;
+  rows.push({name,status,conclusion,...(run?{app:ghString(item.app?.slug,80)}:{})});
+ }
+ return {availability:'available',total:data.total_count,limited:data.total_count>rows.length,rows};
+}
+
 function readChanges(path,from,to){
  const entries=git(path,['diff','--no-ext-diff','--no-textconv','--no-renames','--name-status','-z',from,to,'--']).split('\0');
  if(entries.at(-1)==='')entries.pop();
@@ -96,24 +117,49 @@ export function createReviewTools({runtime,home,ghBin='gh',execute=runFile}){
   try{return readGitHubOrigin(runtime.workspaceContext?.(id).root??runtime.root);}
   catch{return null;}
  }
- async function lookup(id,body){
-  if(!['issue','pr'].includes(body.kind)||!Number.isInteger(body.number)||body.number<1||body.number>2_147_483_647)
-   fail('Enter an issue or pull request number.');
+ async function lookup(id,body,withChecks=false){
+  if(!['issue','pr'].includes(body.kind)||!Number.isInteger(body.number)||body.number<1||body.number>2_147_483_647||
+   (withChecks&&body.kind!=='pr'))fail('Enter a valid pull request or issue number.');
   const repo=workspaceRemote(id);
   if(!repo)fail('Set one GitHub.com fetch URL for the local origin remote first.',409);
   if(githubRunning)fail('Another GitHub lookup is in progress.',409);
   const env={...process.env,GH_HOST:'github.com',GH_PROMPT_DISABLED:'1',GH_NO_UPDATE_NOTIFIER:'1',
    GH_NO_EXTENSION_UPDATE_NOTIFIER:'1',GH_PAGER:'cat',NO_COLOR:'1'};
   delete env.GH_DEBUG;
+  const prefix='/repos/'+repo.slug;
+  async function get(path){
+   // Only checked metadata from the explicit origin goes to GitHub. No prompt or local diff.
+   const {stdout}=await execute(ghBin,['api','--hostname','github.com','--method','GET',prefix+path],
+    {cwd:home,env,encoding:'utf8',timeout:12000,maxBuffer:1024*1024,windowsHide:true});
+   try{return JSON.parse(stdout);}catch{fail('GitHub returned unreadable metadata.',502);}
+  }
   githubRunning=true;
   try{
-   // Explicit GET against a fixed host and validated local origin. Never pass a prompt, a note, or a workspace path.
-   const path='/repos/'+repo.slug+'/'+(body.kind==='pr'?'pulls':'issues')+'/'+body.number;
-   const {stdout}=await execute(ghBin,['api','--hostname','github.com','--method','GET',path],
-    {cwd:home,env,encoding:'utf8',timeout:12000,maxBuffer:1024*1024,windowsHide:true});
-   let data;
-   try{data=JSON.parse(stdout);}catch{fail('GitHub returned unreadable metadata.',502);}
-   return ghView(data,repo,body.kind,body.number);
+   const data=await get('/'+(body.kind==='pr'?'pulls':'issues')+'/'+body.number);
+   const item=ghView(data,repo,body.kind,body.number);
+   if(!withChecks)return item;
+   const head=data.head?.sha;
+   if(!githubSha(head))fail('GitHub did not return a valid PR head commit.',502);
+   // The SHA comes from this fresh PR response, never from the submitted form.
+   const commit='/commits/'+head;
+   const sources=await Promise.allSettled([
+    get(commit+'/check-runs?filter=latest&per_page='+CI_PAGE),
+    get(commit+'/status?per_page='+CI_PAGE),
+   ]);
+   if(workspaceRemote(id)?.slug!==repo.slug)fail('The workspace origin changed. Refresh and look up the pull request again.',409);
+   const read=(index,kind)=>sources[index].status==='fulfilled'?checkedSource(sources[index].value,kind,head):
+    {availability:'unavailable',total:null,limited:false,rows:[]};
+   let localHead=null,relation='unknown';
+   try{
+    const patch=runtime.review(id);
+    if(hashOk(patch.head)){
+     localHead=patch.head;
+     relation=localHead!==head?'different':patch.summary?'dirty':'same';
+    }
+   }catch{}
+   const sourceRepo=ghString(data.head?.repo?.full_name,140).toLowerCase();
+   return {item,head,localHead,relation,fork:sourceRepo?sourceRepo!==repo.slug.toLowerCase():null,
+    checkedAt:new Date().toISOString(),checks:read(0,'checks'),statuses:read(1,'statuses')};
   }catch(err){
    if(err.status)throw err;
    if(err.code==='ENOENT')fail('Install the GitHub CLI and sign in to look up GitHub items.',501);
@@ -122,6 +168,7 @@ export function createReviewTools({runtime,home,ghBin='gh',execute=runFile}){
    fail('GitHub lookup failed. Check the CLI sign-in and repository access.',502);
   }finally{githubRunning=false;}
  }
+
  async function action(id,body){
   const {workspace}=runtime.detail(id);
   if(!body||typeof body!=='object'||Array.isArray(body))fail('Expected a review action.');
@@ -155,6 +202,7 @@ export function createReviewTools({runtime,home,ghBin='gh',execute=runFile}){
     return makeDraft({...workspace,path:runtime.workspaceContext?.(id).path??workspace.path},patch);
    }
    case 'github':return lookup(id,body);
+   case 'github-checks':return lookup(id,body,true);
    default:fail('Unknown review action.');
   }
  }

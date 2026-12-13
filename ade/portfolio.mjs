@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import {join} from 'node:path';
 import {existsSync,realpathSync} from 'node:fs';
-import {createRuntime,git} from './runtime.mjs';
+import {createRuntime,git,validateArchiveBatch} from './runtime.mjs';
 
 export function describeRepos(paths){
  const all=new Map();
@@ -12,12 +12,12 @@ export function describeRepos(paths){
  }
  return all;
 }
-export function createPortfolio({paths,home,pi,model}){
+export function createPortfolio({paths,home,pi,piArgs,model}){
  const instances=new Map();
  const repos=describeRepos(paths),legacy=existsSync(join(home,'state.json'));
  if(legacy&&repos.size!==1)throw Error('The selected state directory is a legacy single-repository directory. Start it with one repository or use a new portfolio directory.');
  for(const [id,root] of repos){
-  const runtime=createRuntime({root,home:legacy?home:join(home,id),pi,model});instances.set(id,runtime);
+  const runtime=createRuntime({root,home:legacy?home:join(home,id),pi,piArgs,model});instances.set(id,runtime);
  }
  if(!instances.size)throw Error('At least one trusted repository is needed.');
  const choices=()=>[...instances].map(([id,r])=>({id,name:r.name,root:r.root}));
@@ -39,11 +39,19 @@ export function createPortfolio({paths,home,pi,model}){
   detail(k){const {r,repo}=resolve(k),data=r.detail(k);data.workspace.repo=repo;return data;},
   workspaceContext:(k)=>bind('workspaceContext',k),
   review:(k)=>bind('review',k),
-  commit:(k,b)=>bind('commit',k,b),
+  commit:(k,b,verify)=>bind('commit',k,b,verify),
   prompt:(k,message)=>({...bind('prompt',k,message),repo:resolve(k).repo}),
   abort:(k)=>({...bind('abort',k),repo:resolve(k).repo}),
   handoff:async k=>{const {r,repo}=resolve(k),d=await r.handoff(k);return {...d,workspace:{...d.workspace,repo}};},
   archive:(k,a)=>({...bind('archive',k,a),repo:resolve(k).repo}),
+  archiveMany(keys,value){
+   validateArchiveBatch(keys,value);
+   const owners=keys.map(resolve),first=owners[0];
+   if(owners.some(owner=>owner.repo!==first.repo))
+    throw Object.assign(Error('批量操作只能在同一仓库内完成；没有工作区被改动。'),{status:409});
+   return first.r.archiveMany(keys,value).map(w=>({...w,repo:first.repo}));
+  },
+  updateCard(k,b){const {r,repo}=resolve(k);return {...r.updateCard(k,b),repo};},
   returnControl:k=>({...bind('returnControl',k),repo:resolve(k).repo}),
   watch(k,fn){const {r,repo}=resolve(k);return r.watch(k,(e,w)=>fn(e,{...w,repo}));},
   watchAll(fn){const stop=[...instances.values()].map(r=>r.watchAll(fn));return ()=>stop.forEach(close=>close());},

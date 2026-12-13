@@ -232,5 +232,5 @@ export function createTerminals({
   enabled=false;clearInterval(sweep);
   for(const s of byWorkspace.values())terminate(s,'shutdown');
  }
- return {open,read,input,stop,close};
+ return {open,read,input,stop,close,hasOpen:id=>byWorkspace.has(id)};
 }

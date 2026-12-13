@@ -14,3 +14,10 @@ coverage
 
 # Vagrant React workbench bundle
 /ade/ui/dist/
+
+
+/ade/desktop/staged/
+/ade/desktop/stage-*/
+/ade/desktop/build/
+
+/ade/desktop/VagrantADE

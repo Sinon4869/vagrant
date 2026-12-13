@@ -1,0 +1,148 @@
+name: Vagrant desktop preview
+
+on:
+  push:
+    branches: [iteration/compare-workspaces]
+    paths: ['ade/**', '.github/workflows/vagrant-preview.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vagrant-preview-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  MYGO_CLI: github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.12
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/iteration/compare-workspaces'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: ade/desktop/go.sum
+      - name: Test the production workbench
+        run: |
+          npm --prefix ade/ui ci --ignore-scripts
+          npm --prefix ade/ui test
+          node --test ade/test/*.test.mjs ade/desktop/test/staging.test.mjs
+          node ade/desktop/stage.mjs
+          (cd ade/desktop && go test ./...)
+      - name: Build and verify portable archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./ade/desktop/mygo.json').version")"
+          out="$RUNNER_TEMP/vagrant-cross"
+          mkdir -p dist
+          (
+            cd ade/desktop
+            go run "$MYGO_CLI" build -platform darwin/arm64,darwin/amd64,windows/amd64,windows/arm64 \
+              -skip-installer -skip-dmg -skip-notarize -o "$out"
+          )
+          for target in darwin-arm64 darwin-amd64 windows-amd64 windows-arm64; do
+            case "$target" in
+              darwin-*) file "$out/$target/Vagrant ADE.app/Contents/MacOS/Vagrant ADE" | grep 'Mach-O';;
+              windows-*) file "$out/$target/Vagrant ADE.exe" | grep -E 'PE32';;
+            esac
+            name="Vagrant-ADE-$version-$target.zip"
+            (cd "$out/$target" && zip -qry "$GITHUB_WORKSPACE/dist/$name" .)
+            unzip -t "dist/$name"
+          done
+          (cd dist && sha256sum ./*.zip > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-desktop-builds
+          path: dist/
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-latest, target: darwin-arm64 }
+          - { runner: windows-latest, target: windows-amd64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v5
+        with:
+          name: verified-desktop-builds
+          path: dist
+      - name: Start the embedded workbench on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=(dist/*-darwin-arm64.zip)
+          mkdir -p "$RUNNER_TEMP/packaged-app" "$RUNNER_TEMP/smoke-repo"
+          ditto -x -k "${archive[0]}" "$RUNNER_TEMP/packaged-app"
+          git -C "$RUNNER_TEMP/smoke-repo" init -qb main
+          git -C "$RUNNER_TEMP/smoke-repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit --allow-empty -qm base
+          VAGRANT_ADE_HOME="$RUNNER_TEMP/smoke-state" VAGRANT_DISABLE_TERMINAL=1 \
+            "$RUNNER_TEMP/packaged-app/Vagrant ADE.app/Contents/MacOS/Vagrant ADE" --smoke "$RUNNER_TEMP/smoke-repo"
+      - name: Start the embedded workbench on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Get-ChildItem dist -Filter '*-windows-amd64.zip' | Select-Object -First 1
+          $app = Join-Path $env:RUNNER_TEMP 'packaged-app'
+          $repo = Join-Path $env:RUNNER_TEMP 'smoke repo'
+          Expand-Archive $archive.FullName $app
+          New-Item -Type Directory -Path $repo | Out-Null
+          git -C $repo init -qb main
+          if ($LASTEXITCODE) { throw 'git init failed' }
+          git -C $repo -c user.name=Fixture -c user.email=fixture@example.invalid commit --allow-empty -qm base
+          if ($LASTEXITCODE) { throw 'fixture commit failed' }
+          $env:VAGRANT_ADE_HOME = Join-Path $env:RUNNER_TEMP 'smoke state'
+          $process = Start-Process -FilePath (Join-Path $app 'Vagrant ADE.exe') -ArgumentList @('--smoke', ('"' + $repo + '"')) -PassThru -Wait -NoNewWindow
+          if ($process.ExitCode -ne 0) { throw "Desktop smoke failed: $($process.ExitCode)" }
+
+  publish:
+    needs: [build, smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: verified-desktop-builds
+          path: dist
+      - name: Publish the tested commit as a pre-release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          tag="vagrant-preview-${GITHUB_SHA:0:12}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "This commit already has a release; leaving its assets unchanged."
+            exit 0
+          fi
+          cat > "$RUNNER_TEMP/vagrant-release-notes.md" <<EOF_NOTES
+          Vagrant ADE desktop preview for commit $GITHUB_SHA.
+
+          - Portable Windows x64/ARM64 and macOS Apple Silicon/Intel archives.
+          - Headless startup was checked on GitHub's Windows x64 and macOS arm64 runners. The GUI and other architectures have not been validated on those machines.
+          - Requires Node.js 24+, Git, and existing Pi/model configuration for agent sessions. On Windows, the local integrated POSIX terminal is disabled.
+          - These previews are not code-signed or notarized.
+          EOF_NOTES
+          gh release create "$tag" dist/*.zip dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "Vagrant ADE preview · ${GITHUB_SHA:0:12}" --prerelease --latest=false \
+            --notes-file "$RUNNER_TEMP/vagrant-release-notes.md"

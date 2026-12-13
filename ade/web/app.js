@@ -75,6 +75,8 @@ async function choose(id){
   const endpoint='/api/workspaces/'+id;const stream=new EventSource(endpoint+'/events?after='+last);source=stream;
   stream.onmessage=e=>{if(selected?.id!==id)return;const d=JSON.parse(e.data);const before=selected.status;append(d.event);update(d.workspace);if((busy(before)||d.event.kind==='state')&&!busy(d.workspace.status))diff().catch(err);};
   stream.addEventListener('catchup',e=>{if(seq!==opening)return;const d=JSON.parse(e.data);for(const event of d.events)append(event);update(d.workspace);diff().catch(err);});
+  stream.addEventListener('reset',e=>{if(seq!==opening)return;const d=JSON.parse(e.data);last=0;$('#feed').replaceChildren();for(const event of d.events)append(event);update(d.workspace);diff().catch(err);});
+  stream.addEventListener('synced',e=>{if(seq!==opening)return;const d=JSON.parse(e.data);update(d.workspace);});
   await diff();
  }catch(e){if(seq===opening)err(e);}
 }
